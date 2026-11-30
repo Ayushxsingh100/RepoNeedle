@@ -28,8 +28,13 @@ import time
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parent
+if str(PACKAGE) not in sys.path:
+    sys.path.insert(0, str(PACKAGE))
+import linux_probes  # noqa: E402
+
 EXPECTED = json.loads((PACKAGE / "expected.json").read_text(encoding="utf-8"))
-LOCK = PACKAGE / "requirements-lock.txt"
+LOCK_WIN = PACKAGE / "requirements-lock.txt"
+LOCK_LINUX = PACKAGE / "requirements-lock-linux.txt"
 BUNDLE = PACKAGE / "reponeedle_30k.bundle"
 GITHUB = "https://github.com/krishika08/RepoNeedle.git"
 TREE_DIRS = {"baseline": "stage3_60fbfc0", "intern": "stage4_643fa22", "candidate": "stage4_1_42b59bb"}
@@ -66,16 +71,22 @@ def sha256_file(p: Path) -> str:
     return h.hexdigest()
 
 
+def lock_file(target_platform: str | None = None) -> Path:
+    plat = target_platform or sys.platform
+    return LOCK_LINUX if plat.startswith("linux") else LOCK_WIN
+
+
 def paths(workdir: str) -> dict:
     w = Path(workdir).resolve()
+    py = w / "venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     return {"work": w, "src": w / "src", "trees": w / "trees", "venv": w / "venv",
-            "py": w / "venv" / "Scripts" / "python.exe", "tmp": w / "tmp", "results": w / "results",
+            "py": py, "tmp": w / "tmp", "results": w / "results",
             **{k: w / "trees" / d for k, d in TREE_DIRS.items()}}
 
 
-def lock_pins() -> dict:
+def lock_pins(target_platform: str | None = None) -> dict:
     pins = {}
-    for line in LOCK.read_text(encoding="utf-8").splitlines():
+    for line in lock_file(target_platform).read_text(encoding="utf-8").splitlines():
         if line.strip() and not line.startswith("#"):
             name, ver = line.split()[0].split("==")
             pins[canon(name)] = ver
@@ -86,10 +97,13 @@ def canon(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-# ------------------------------------------------------------------------------------------------- Windows probes
+# ------------------------------------------------------------------------------------------------- platform probes
 
-def power_status() -> dict:
-    """GetSystemPowerStatus, raw, plus a classification (see expected.json power_policy)."""
+def power_status(power_policy: str = "auto") -> dict:
+    """Power status & classification (Windows GetSystemPowerStatus, or Linux /sys/class/power_supply + cloud policy)."""
+    if sys.platform.startswith("linux"):
+        pol = "strict" if power_policy == "auto" else power_policy
+        return linux_probes.power_status_linux(policy=pol)
     if sys.platform != "win32":
         return {"available": False, "classification": "unsupported_platform", "ok": False}
 
@@ -116,6 +130,8 @@ def power_status() -> dict:
 
 
 def memory_status() -> dict:
+    if sys.platform.startswith("linux"):
+        return linux_probes.memory_status_linux()
     class MS(ctypes.Structure):
         _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
                     ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
@@ -129,7 +145,9 @@ def memory_status() -> dict:
             "commit_available_bytes": m.ullAvailPageFile, "memory_load_percent": m.dwMemoryLoad}
 
 
-def cpu_busy_percent(seconds: float) -> float:
+def cpu_busy_percent(seconds: float) -> float | None:
+    if sys.platform.startswith("linux"):
+        return linux_probes.cpu_busy_percent_linux(seconds)
     def times():
         idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
         ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
@@ -173,9 +191,30 @@ def execution_environment() -> dict:
 
 
 def environment_record(p: dict) -> dict:
+    from importlib import metadata
+    common_env = {k: os.environ.get(k) for k in ("PYTHONHASHSEED", "PYTHONPATH", "PYTHONOPTIMIZE",
+                                                  "PYTHONDONTWRITEBYTECODE", "OMP_NUM_THREADS",
+                                                  "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")}
+    py_info = {"version": sys.version, "implementation": platform.python_implementation(),
+               "bits": ctypes.sizeof(ctypes.c_void_p) * 8, "in_package_venv": in_venv(p),
+               "executable": sys.executable}
+    dists = sorted(f"{d.metadata['Name']}=={d.version}" for d in metadata.distributions())
+    if sys.platform.startswith("linux"):
+        return {
+            "recorded_utc": utc(),
+            "os": {"platform": platform.platform(), **linux_probes.execution_environment_linux()},
+            "cpu": linux_probes.cpu_info_linux(),
+            "memory": linux_probes.memory_status_linux(),
+            "execution_environment": linux_probes.execution_environment_linux(),
+            "disk": linux_probes.storage_status_linux(p["work"], p["tmp"], 10 * GIB),
+            "python": py_info,
+            "distributions": dists,
+            "git": git("--version"),
+            "environment_variables": common_env,
+            "temp_dir_under_workdir": True,
+        }
     pf = subprocess.run(["powercfg", "/getactivescheme"], capture_output=True, text=True).stdout.strip()
     drive = p["work"].drive or str(p["work"])[:2]
-    from importlib import metadata
     return {
         "recorded_utc": utc(),
         "os": {"platform": platform.platform(), "win32_ver": platform.win32_ver(),
@@ -190,13 +229,10 @@ def environment_record(p: dict) -> dict:
         "power_plan": pf,
         "disk": {"workdir_drive": drive, "free_bytes": shutil.disk_usage(p["work"]).free,
                  "physical_disks": cim("Get-PhysicalDisk | Select-Object MediaType,BusType,Size")},
-        "python": {"version": sys.version, "implementation": platform.python_implementation(),
-                   "bits": ctypes.sizeof(ctypes.c_void_p) * 8, "in_package_venv": in_venv(p)},
-        "distributions": sorted(f"{d.metadata['Name']}=={d.version}" for d in metadata.distributions()),
+        "python": py_info,
+        "distributions": dists,
         "git": git("--version"),
-        "environment_variables": {k: os.environ.get(k) for k in ("PYTHONHASHSEED", "PYTHONPATH", "PYTHONOPTIMIZE",
-                                                                 "PYTHONDONTWRITEBYTECODE", "OMP_NUM_THREADS",
-                                                                 "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")},
+        "environment_variables": common_env,
         "temp_dir_under_workdir": True,
     }
 
@@ -237,7 +273,7 @@ PARENT_IMPORT = ("import sys, json; sys.path.insert(0, sys.argv[1]); import stag
 
 def clean_env(p: dict) -> dict:
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHASHSEED", "PYTHONHOME")}
-    env.update(TEMP=str(p["tmp"]), TMP=str(p["tmp"]))
+    env.update(TMPDIR=str(p["tmp"]), TEMP=str(p["tmp"]), TMP=str(p["tmp"]))
     return env
 
 
@@ -281,10 +317,10 @@ def check_dependencies() -> dict:
             "ok": not mismatched and not extra and "reponeedle" not in installed}
 
 
-def preflight(p: dict, results: Path, smoke_files=None) -> dict:
+def preflight(p: dict, results: Path, smoke_files=None, power_policy: str = "auto") -> dict:
     print("preflight: checking environment ...", flush=True)
     checks, record = {}, {}
-    checks["platform"] = {"value": sys.platform, "ok": sys.platform == "win32"}
+    checks["platform"] = {"value": sys.platform, "ok": sys.platform == "win32" or sys.platform.startswith("linux")}
     exp_py = EXPECTED["python"]["version"]
     checks["python"] = {"value": platform.python_version(), "expected": exp_py,
                         "ok": platform.python_version() == exp_py and platform.python_implementation() == "CPython"
@@ -293,22 +329,35 @@ def preflight(p: dict, results: Path, smoke_files=None) -> dict:
     checks["dependencies"] = check_dependencies()
     checks["revisions"] = check_revisions(p)
     checks["imports"] = check_imports(p)
-    pw = power_status()
+    pw = power_status(power_policy)
     checks["power"] = pw
     mem = memory_status()
     req = EXPECTED["memory_requirements"]
-    checks["memory"] = {"total_gib": round(mem["total_bytes"] / GIB, 2), "available_gib": round(mem["available_bytes"] / GIB, 2),
+    total_gib = round(mem["total_bytes"] / GIB, 2) if mem.get("total_bytes") is not None else None
+    avail_gib = round(mem["available_bytes"] / GIB, 2) if mem.get("available_bytes") is not None else None
+    headroom_ok = mem.get("headroom_known", True)
+    checks["memory"] = {"total_gib": total_gib, "available_gib": avail_gib,
                         "required_total_gib": req["minimum_total_ram_gib"] - 2,  # a "32 GB" machine reports ~31.7 GiB
-                        "required_available_gib": req["minimum_available_gib_before_start"]}
+                        "required_available_gib": req["minimum_available_gib_before_start"],
+                        "headroom_known": headroom_ok,
+                        "cgroup_version": mem.get("cgroup_version"),
+                        "cgroup_limit_gib": round(mem["cgroup_limit_bytes"] / GIB, 2) if mem.get("cgroup_limit_bytes") is not None else None,
+                        "warnings": mem.get("warnings", [])}
     checks["memory"]["ok"] = bool(smoke_files) or (
-        checks["memory"]["total_gib"] >= checks["memory"]["required_total_gib"]
-        and checks["memory"]["available_gib"] >= checks["memory"]["required_available_gib"])
+        headroom_ok
+        and total_gib is not None and avail_gib is not None
+        and total_gib >= checks["memory"]["required_total_gib"]
+        and avail_gib >= checks["memory"]["required_available_gib"])
     if smoke_files:
         checks["memory"]["not_enforced"] = "smoke run"
-    free = shutil.disk_usage(p["work"]).free
-    checks["disk"] = {"free_gib": round(free / GIB, 1), "required_gib": 10, "ok": free >= 10 * GIB}
+    if sys.platform.startswith("linux"):
+        checks["disk"] = linux_probes.storage_status_linux(p["work"], p["tmp"], 10 * GIB)
+    else:
+        free = shutil.disk_usage(p["work"]).free
+        checks["disk"] = {"free_gib": round(free / GIB, 1), "required_gib": 10, "ok": free >= 10 * GIB}
     busy = cpu_busy_percent(10.0)
-    checks["cpu_idle"] = {"busy_percent_10s": busy, "max_allowed": MAX_PREFLIGHT_CPU_BUSY, "ok": busy <= MAX_PREFLIGHT_CPU_BUSY}
+    checks["cpu_idle"] = {"busy_percent_10s": busy, "max_allowed": MAX_PREFLIGHT_CPU_BUSY,
+                          "ok": busy is not None and busy <= MAX_PREFLIGHT_CPU_BUSY}
     print("preflight: regenerating the 30,000-file dataset and checking its manifest ...", flush=True)
     ds_out = results / "dataset_verification.json"
     r = subprocess.run([str(p["py"]), str(PACKAGE / "verify_datasets.py"), "--candidate-root", str(p["candidate"]),
@@ -321,7 +370,7 @@ def preflight(p: dict, results: Path, smoke_files=None) -> dict:
     out = {"utc": utc(), "ok": not failed, "failed_checks": failed,
            "mode": {"smoke": bool(smoke_files), "files": smoke_files or FULL_FILES}, "checks": checks,
            "environment": record,
-           "package": {"expected_json_sha256": sha256_file(PACKAGE / "expected.json"), "lock_sha256": sha256_file(LOCK),
+           "package": {"expected_json_sha256": sha256_file(PACKAGE / "expected.json"), "lock_sha256": sha256_file(lock_file()),
                        "rn30k_sha256": sha256_file(Path(__file__))}}
     (results / "preflight.json").write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
     for k, v in checks.items():
@@ -332,10 +381,17 @@ def preflight(p: dict, results: Path, smoke_files=None) -> dict:
 # ------------------------------------------------------------------------------------------------- commands
 
 def cmd_setup(a) -> int:
+    if getattr(a, "python", None) and Path(a.python).resolve() != Path(sys.executable).resolve():
+        py_bin = Path(a.python).resolve()
+        if not py_bin.exists():
+            die(f"specified --python does not exist: {py_bin}")
+        args = [str(py_bin), str(Path(__file__)), "setup", "--workdir", a.workdir, "--source", a.source]
+        return subprocess.run(args).returncode
     p = paths(a.workdir)
-    if platform.python_version() != EXPECTED["python"]["version"]:
-        die(f"setup must run with CPython {EXPECTED['python']['version']} (this is {platform.python_version()}); "
-            "install it from python.org and use: py -3.12 rn30k.py setup ...")
+    if platform.python_version() != EXPECTED["python"]["version"] or ctypes.sizeof(ctypes.c_void_p) != 8:
+        die(f"setup must run with 64-bit CPython {EXPECTED['python']['version']} (this is {platform.python_version()}); "
+            "on Windows use: py -3.12 rn30k.py setup ...; on Linux provision Python 3.12.10 (e.g. uv python install 3.12.10) "
+            "and pass --python <path>")
     if p["src"].exists() or p["trees"].exists() or p["venv"].exists():
         die(f"{p['work']} already contains a setup; use a new, empty --workdir")
     p["work"].mkdir(parents=True, exist_ok=True)
@@ -355,16 +411,19 @@ def cmd_setup(a) -> int:
         die(f"revision check failed: {json.dumps(rev, indent=1)}")
     print("setup: virtual environment and locked dependencies ...", flush=True)
     subprocess.run([sys.executable, "-m", "venv", str(p["venv"])], check=True)
+    lock = lock_file()
     subprocess.run([str(p["py"]), "-m", "pip", "install", "-q", "--disable-pip-version-check", "--require-hashes",
-                    "--no-deps", "--only-binary=:all:", "-r", str(LOCK)], check=True)
+                    "--no-deps", "--only-binary=:all:", "-r", str(lock)], check=True)
     pip_check = subprocess.run([str(p["py"]), "-m", "pip", "check"], capture_output=True, text=True)
     p["tmp"].mkdir(exist_ok=True)
-    rec = {"utc": utc(), "source": a.source, "bundle_sha256": sha256_file(BUNDLE) if a.source == "bundle" else None,
-           "revisions": rev, "python": platform.python_version(), "pip_check": pip_check.stdout.strip(),
-           "lock_sha256": sha256_file(LOCK), "git": git("--version")}
+    rec = {"utc": utc(), "platform": sys.platform, "source": a.source,
+           "bundle_sha256": sha256_file(BUNDLE) if a.source == "bundle" else None,
+           "revisions": rev, "python": platform.python_version(), "base_executable": sys.executable,
+           "pip_check": pip_check.stdout.strip(), "lock_file": lock.name, "lock_sha256": sha256_file(lock),
+           "git": git("--version")}
     (p["work"] / "setup.json").write_text(json.dumps(rec, indent=1) + "\n", encoding="utf-8")
     print(json.dumps(rev, indent=1))
-    print(f"\nsetup complete. Next:  py -3.12 \"{Path(__file__)}\" run --workdir \"{p['work']}\"")
+    print(f"\nsetup complete. Next:  \"{p['py']}\" \"{Path(__file__)}\" run --workdir \"{p['work']}\"")
     return 0 if pip_check.returncode == 0 else 1
 
 
@@ -380,7 +439,7 @@ def cmd_preflight(a) -> int:
     reexec_in_venv(p)
     results = Path(a.results).resolve() if a.results else p["work"] / "preflight_only"
     results.mkdir(parents=True, exist_ok=True)
-    return 0 if preflight(p, results)["ok"] else 1
+    return 0 if preflight(p, results, power_policy=a.power_policy)["ok"] else 1
 
 
 def cmd_run(a) -> int:
@@ -393,7 +452,7 @@ def cmd_run(a) -> int:
         die(f"{results} is not empty; raw results are never overwritten. Use a new --results directory.")
     results.mkdir(parents=True, exist_ok=True)
     p["tmp"].mkdir(exist_ok=True)
-    pre = preflight(p, results, smoke)
+    pre = preflight(p, results, smoke, power_policy=a.power_policy)
     if not pre["ok"]:
         die(f"preflight failed: {pre['failed_checks']} (details in {results / 'preflight.json'}). Nothing was run.")
     harness = p["candidate"] / BENCH_REL / "stage4_benchmark.py"
@@ -406,18 +465,26 @@ def cmd_run(a) -> int:
     print(f"\nbenchmark: started {utc()} (expect several hours on a fast machine; do not use the machine meanwhile)",
           flush=True)
     started = utc()
-    with open(results / "harness.log", "w", encoding="utf-8") as log:
-        log.write(f"started {started}\n")
-        proc = subprocess.Popen(cmd, cwd=results, env=clean_env(p), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, encoding="utf-8", errors="replace")
-        for line in proc.stdout:
-            print(line, end="", flush=True)
-            log.write(line)
-            log.flush()
-        rc = proc.wait()
-        log.write(f"exit {rc} {utc()}\n")
-    post = {"utc": utc(), "harness_started_utc": started, "harness_exit_code": rc, "power": power_status(),
-            "memory": memory_status()}
+    monitor = linux_probes.LinuxResourceMonitor(interval_s=2.0) if sys.platform.startswith("linux") else None
+    if monitor is not None:
+        monitor.start()
+    try:
+        with open(results / "harness.log", "w", encoding="utf-8") as log:
+            log.write(f"started {started}\n")
+            proc = subprocess.Popen(cmd, cwd=results, env=clean_env(p), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding="utf-8", errors="replace")
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                log.write(line)
+                log.flush()
+            rc = proc.wait()
+            log.write(f"exit {rc} {utc()}\n")
+    finally:
+        if monitor is not None:
+            mon_report = monitor.stop()
+            (results / "linux_resource_monitor.json").write_text(json.dumps(mon_report, indent=1) + "\n", encoding="utf-8")
+    post = {"utc": utc(), "harness_started_utc": started, "harness_exit_code": rc,
+            "power": power_status(a.power_policy), "memory": memory_status()}
     (results / "postflight.json").write_text(json.dumps(post, indent=1) + "\n", encoding="utf-8")
     val = validate(results, p)
     write_checksums(results)
@@ -446,6 +513,10 @@ def validate(results: Path, p=None) -> dict:
         return out
     d = json.loads(data_path.read_text(encoding="utf-8"))
     post = json.loads((results / "postflight.json").read_text(encoding="utf-8")) if (results / "postflight.json").exists() else {}
+    mon_path = results / "linux_resource_monitor.json"
+    mon = json.loads(mon_path.read_text(encoding="utf-8")) if mon_path.exists() else None
+    platform_val = pre.get("checks", {}).get("platform", {}).get("value", "win32")
+    is_linux = str(platform_val).startswith("linux")
     names = list(EXPECTED["revisions"])
 
     revs = d.get("revisions", {})
@@ -455,7 +526,7 @@ def validate(results: Path, p=None) -> dict:
     req["package_versions"] = all(revs.get(n, {}).get("package_version") == "1.2.0" for n in names)
     env = d.get("environment", {})
     req["python_version"] = env.get("python") == EXPECTED["python"]["version"]
-    pins = lock_pins()
+    pins = lock_pins(platform_val)
     req["dependency_versions"] = all(env.get(m) == pins.get(m) for m in ("numpy", "scipy", "networkx", "pydantic", "pathspec"))
     argv = env.get("argv", [])
 
@@ -481,8 +552,17 @@ def validate(results: Path, p=None) -> dict:
 
     phases = ("uncached", "cold_cached", "warm_restart")
     complete, digests = True, []
-    na_power = (pre.get("checks", {}).get("power", {}).get("classification") == "not_applicable_no_system_battery"
-                and post.get("power", {}).get("classification") == "not_applicable_no_system_battery")
+    pre_pw = pre.get("checks", {}).get("power", {})
+    post_pw = post.get("power", {})
+    na_power_win = (not is_linux
+                    and pre_pw.get("classification") == "not_applicable_no_system_battery"
+                    and post_pw.get("classification") == "not_applicable_no_system_battery")
+    na_power_cloud = (is_linux
+                      and pre_pw.get("classification") == "not_applicable_cloud_container"
+                      and post_pw.get("classification") == "not_applicable_cloud_container"
+                      and pre_pw.get("policy") == "cloud"
+                      and post_pw.get("policy") == "cloud")
+    na_power = na_power_win or na_power_cloud
     unreliable_power = []
     for i, r in enumerate(rounds, 1):
         for n in names:
@@ -515,7 +595,10 @@ def validate(results: Path, p=None) -> dict:
     req["power_state_reliable"] = not unreliable_power
     cond = run.get("conditions", {})
     req["no_sleep_or_standby_events"] = cond.get("sleep_or_standby_events_during_workload") == []
-    req["keep_awake_requested"] = cond.get("keep_awake_requested") is True
+    # stage3_benchmark.keep_awake() is Windows-only and returns False on Linux.
+    req["keep_awake_requested"] = (cond.get("keep_awake_requested") is False) if is_linux else (cond.get("keep_awake_requested") is True)
+    if mon is not None:
+        req["no_container_oom_events"] = not mon.get("anomalies", {}).get("oom_detected", False)
     harness_excluded = run.get("summary", {}).get("excluded_phases", [])
     req["exclusions_consistent_with_harness"] = len(harness_excluded) == len(excluded)
 
@@ -532,9 +615,27 @@ def validate(results: Path, p=None) -> dict:
                    for phase in phases} for n in names}
     info.update(clean_rounds_per_revision_and_phase=clean_n, excluded_phases=excluded,
                 unreliable_power_phases=unreliable_power, power_not_applicable=na_power,
+                power_not_applicable_cloud=na_power_cloud,
+                power_classification=pre_pw.get("classification"),
+                keep_awake_applicable=(not is_linux),
+                platform=platform_val,
                 preflight_failed_checks=pre.get("failed_checks"), harness_exit_code=post.get("harness_exit_code"),
                 ready_engine_s={n: {phase: [r.get(n, {}).get(phase, {}).get("seconds_to_ready_engine") for r in rounds]
                                     for phase in phases} for n in names})
+    if is_linux:
+        info["linux_memory_accounting_note"] = (
+            "On Linux, pinned stage2_benchmark/stage4_benchmark sets peak_committed_bytes == peak_rss_bytes == "
+            "ru_maxrss * 1024 and reads host SC_AVPHYS_PAGES; it is not Windows PeakPagefileUsage. "
+            "See linux_resource_monitor.json for container cgroup memory, swap, throttling, and OOM counters."
+        )
+    if mon is not None:
+        info["linux_resource_monitor_summary"] = {
+            "peak_cgroup_current_bytes": mon.get("peak_cgroup_current_bytes"),
+            "cgroup_reported_peak_bytes": mon.get("cgroup_reported_peak_bytes"),
+            "peak_swap_used_bytes": mon.get("peak_swap_used_bytes"),
+            "deltas": mon.get("deltas"),
+            "anomalies": mon.get("anomalies"),
+        }
     failed = [k for k, v in req.items() if not v]
     status = ("SMOKE_" if smoke else "") + ("FAIL" if failed else ("PASS_WITH_EXCLUSIONS" if excluded else "PASS"))
     out = {"validated_utc": utc(), "status": status, "mode": {"smoke": smoke, "files": n_files}, "failed_requirements": failed, "required": req, "info": info,
@@ -558,14 +659,19 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("setup")
     s.add_argument("--workdir", required=True)
+    s.add_argument("--python", default=None, help="path to Python 3.12.10 interpreter (e.g. from uv/pyenv)")
     s.add_argument("--source", choices=("bundle", "github"), default="bundle" if BUNDLE.exists() else "github",
                    help="default: the bundle when it is next to this script (the zip), otherwise GitHub (the repository copy)")
     s = sub.add_parser("preflight")
     s.add_argument("--workdir", required=True)
     s.add_argument("--results", default=None)
+    s.add_argument("--power-policy", choices=("auto", "strict", "cloud"), default="auto",
+                   help="Linux power policy: 'strict' requires hardware Mains AC; 'cloud' accepts cloud/container without power_supply")
     s = sub.add_parser("run")
     s.add_argument("--workdir", required=True)
     s.add_argument("--results", default=None)
+    s.add_argument("--power-policy", choices=("auto", "strict", "cloud"), default="auto",
+                   help="Linux power policy: 'strict' requires hardware Mains AC; 'cloud' accepts cloud/container without power_supply")
     s.add_argument("--smoke-files", type=int, default=None,
                    help="pipeline check with N files instead of 30,000 (memory requirement not enforced; output "
                         "stage4_1_benchmark_smoke.json; never a benchmark result)")

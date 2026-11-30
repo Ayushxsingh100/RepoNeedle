@@ -1,0 +1,345 @@
+"""
+Automated tests for the RepoNeedle Stage 4.1 Linux/Kaggle external 30K benchmark port
+and Windows regression checks.
+
+Note: Linux cgroup/proc/sysfs tests use mocked filesystem trees (run on Windows or Linux);
+actual Kaggle Linux execution must be performed separately by the operator.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+EXT_30K = Path(__file__).resolve().parents[1] / "reports" / "v2_completion" / "persistent_indexing" / "external_30k"
+if str(EXT_30K) not in sys.path:
+    sys.path.insert(0, str(EXT_30K))
+
+import linux_probes  # noqa: E402
+import rn30k  # noqa: E402
+
+GIB = 2 ** 30
+
+
+def _write(p: Path, text: str) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+
+
+def _make_linux_root(
+    tmp_path: Path,
+    *,
+    mem_total_kb: int = 64 * 1024 * 1024,
+    mem_avail_kb: int = 60 * 1024 * 1024,
+    cgroup_rel: str = "/kubepods/burstable/pod123",
+    v2_limits: dict[str, tuple[str, str | None]] | None = None,
+    v2_current: str | None = str(703643648),
+    v2_events: str = "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
+    cpu_max: str = "400000 100000",
+    cpu_stat: str = "nr_periods 100\nnr_throttled 2\nthrottled_usec 5000\n",
+    dockerenv: bool = True,
+    power_supplies: dict[str, dict[str, str]] | None = None,
+) -> Path:
+    root = tmp_path / "sysroot"
+    _write(
+        root / "proc/meminfo",
+        f"MemTotal:       {mem_total_kb} kB\n"
+        f"MemAvailable:   {mem_avail_kb} kB\n"
+        f"SwapTotal:      0 kB\n"
+        f"SwapFree:       0 kB\n",
+    )
+    _write(root / "proc/vmstat", "pswpin 0\npswpout 0\npgmajfault 12\noom_kill 0\n")
+    _write(root / "proc/self/cgroup", f"0::{cgroup_rel}\n")
+    _write(root / "proc/1/cgroup", "0::/kubepods/pod123\n")
+    _write(root / "proc/cpuinfo", "processor\t: 0\nmodel name\t: Intel(R) Xeon(R) CPU\ncpu MHz\t\t: 2200.000\n")
+    _write(root / "proc/stat", "cpu  100 0 50 850 0 0 0 0 0 0\n")
+    _write(root / "etc/os-release", 'PRETTY_NAME="Ubuntu 24.04 LTS"\n')
+    if dockerenv:
+        _write(root / ".dockerenv", "")
+
+    cg_base = root / "sys/fs/cgroup"
+    _write(cg_base / "cgroup.controllers", "cpu memory pids\n")
+    rel = cgroup_rel.strip("/")
+    leaf = cg_base / rel if rel else cg_base
+    if v2_limits is None:
+        _write(cg_base / "memory.max", "max\n")
+        _write(leaf / "memory.max", "32212254720\n")
+    else:
+        for subpath, (mmax, mhigh) in v2_limits.items():
+            d = cg_base / subpath.strip("/") if subpath.strip("/") else cg_base
+            _write(d / "memory.max", mmax + "\n")
+            if mhigh is not None:
+                _write(d / "memory.high", mhigh + "\n")
+    if v2_current is not None:
+        _write(leaf / "memory.current", v2_current + "\n")
+    _write(leaf / "memory.events", v2_events)
+    _write(leaf / "cpu.max", cpu_max + "\n")
+    _write(leaf / "cpu.stat", cpu_stat)
+
+    if power_supplies:
+        for name, attrs in power_supplies.items():
+            for k, v in attrs.items():
+                _write(root / "sys/class/power_supply" / name / k, v + "\n")
+    return root
+
+
+def test_cgroup_v2_exact_30_gib_kaggle_profile(tmp_path: Path) -> None:
+    root = _make_linux_root(
+        tmp_path,
+        mem_total_kb=int(31.35 * 1024 * 1024),
+        mem_avail_kb=int(30.19 * 1024 * 1024),
+        cgroup_rel="/",
+        v2_limits={"": ("32212254720", None)},
+        v2_current="703643648",
+    )
+    mem = linux_probes.memory_status_linux(root)
+    assert mem["cgroup_version"] == "v2"
+    assert mem["cgroup_limit_bytes"] == 30 * GIB
+    assert mem["total_bytes"] == 30 * GIB
+    assert mem["available_bytes"] == 30 * GIB - 703643648
+    assert mem["headroom_known"] is True
+    assert mem["total_bytes"] / GIB >= 30.0
+    assert mem["available_bytes"] / GIB >= 16.0
+
+
+def test_nested_cgroup_v2_ancestor_limit_wins(tmp_path: Path) -> None:
+    root = _make_linux_root(
+        tmp_path,
+        cgroup_rel="/kubepods/burstable/pod123",
+        v2_limits={
+            "": ("max", None),
+            "kubepods": (str(40 * GIB), None),
+            "kubepods/burstable": (str(28 * GIB), None),
+            "kubepods/burstable/pod123": ("max", None),
+        },
+        v2_current=str(1 * GIB),
+    )
+    mem = linux_probes.memory_status_linux(root)
+    assert mem["cgroup_limit_bytes"] == 28 * GIB
+    assert mem["total_bytes"] == 28 * GIB
+    assert mem["available_bytes"] == 27 * GIB
+    assert mem["total_bytes"] < 30 * GIB
+
+
+def test_unlimited_cgroup_v2_uses_host_memory(tmp_path: Path) -> None:
+    root = _make_linux_root(
+        tmp_path,
+        mem_total_kb=32 * 1024 * 1024,
+        mem_avail_kb=24 * 1024 * 1024,
+        v2_limits={"": ("max", None), "kubepods": ("max", None), "kubepods/burstable": ("max", None), "kubepods/burstable/pod123": ("max", None)},
+    )
+    mem = linux_probes.memory_status_linux(root)
+    assert mem["cgroup_limit_bytes"] is None
+    assert mem["total_bytes"] == 32 * GIB
+    assert mem["available_bytes"] == 24 * GIB
+
+
+def test_host_container_memory_discrepancy_and_insufficient_available(tmp_path: Path) -> None:
+    # Host has 64 GiB total / 60 GiB avail, but container is capped at 30 GiB with 15 GiB already used -> 15 GiB < 16 GiB
+    root = _make_linux_root(
+        tmp_path,
+        mem_total_kb=64 * 1024 * 1024,
+        mem_avail_kb=60 * 1024 * 1024,
+        v2_limits={"": ("max", None), "kubepods/burstable/pod123": (str(30 * GIB), None)},
+        v2_current=str(15 * GIB),
+    )
+    mem = linux_probes.memory_status_linux(root)
+    assert mem["total_bytes"] == 30 * GIB
+    assert mem["available_bytes"] == 15 * GIB
+    assert mem["available_bytes"] < 16 * GIB
+
+
+def test_missing_or_malformed_cgroup_files_fail_conservatively(tmp_path: Path) -> None:
+    root = _make_linux_root(
+        tmp_path,
+        v2_limits={"": ("not_a_number", None), "kubepods/burstable/pod123": (str(32 * GIB), None)},
+        v2_current=None,
+    )
+    mem = linux_probes.memory_status_linux(root)
+    assert mem["headroom_known"] is False
+    assert mem["available_bytes"] is None
+    assert any("malformed_memory_max" in w for w in mem["warnings"])
+    assert "finite_cgroup_limit_without_current_usage" in mem["warnings"]
+
+
+def test_cgroup_v1_limits_and_unlimited_sentinel(tmp_path: Path) -> None:
+    root = tmp_path / "sysroot_v1"
+    _write(root / "proc/meminfo", f"MemTotal: {32 * 1024 * 1024} kB\nMemAvailable: {20 * 1024 * 1024} kB\n")
+    _write(root / "proc/self/cgroup", "2:memory:/docker/abc\n1:cpu:/docker/abc\n")
+    mem_base = root / "sys/fs/cgroup/memory"
+    _write(mem_base / "memory.limit_in_bytes", "9223372036854771712\n")
+    _write(mem_base / "docker/abc/memory.limit_in_bytes", str(30 * GIB) + "\n")
+    _write(mem_base / "docker/abc/memory.usage_in_bytes", str(2 * GIB) + "\n")
+    mem = linux_probes.memory_status_linux(root)
+    assert mem["cgroup_version"] == "v1"
+    assert mem["cgroup_limit_bytes"] == 30 * GIB
+    assert mem["available_bytes"] == 20 * GIB
+
+
+def test_cpu_quota_and_throttling(tmp_path: Path) -> None:
+    root = _make_linux_root(tmp_path, cpu_max="250000 100000", cpu_stat="nr_periods 50\nnr_throttled 3\nthrottled_usec 12000\n")
+    info = linux_probes.cpu_info_linux(root)
+    assert info["cgroup_cpu_quota_cores"] == 2.5
+    assert info["cgroup_cpu_stat"]["nr_throttled"] == 3
+    assert info["model_name"] == "Intel(R) Xeon(R) CPU"
+
+
+def test_linux_power_policy_modes(tmp_path: Path) -> None:
+    # 1. Container with no power_supply: strict refuses, cloud accepts
+    root_cloud = _make_linux_root(tmp_path / "cloud", dockerenv=True, power_supplies=None)
+    p_strict = linux_probes.power_status_linux(policy="strict", root=root_cloud, environ={})
+    assert p_strict["ok"] is False
+    assert p_strict["classification"] == "unknown_power_environment"
+
+    p_cloud = linux_probes.power_status_linux(policy="cloud", root=root_cloud, environ={"KAGGLE_KERNEL_RUN_TYPE": "Interactive"})
+    assert p_cloud["ok"] is True
+    assert p_cloud["classification"] == "not_applicable_cloud_container"
+    assert p_cloud["harness_ac_power_value"] is None
+
+    # 2. Discharging battery: always refused even with cloud policy
+    root_bat = _make_linux_root(
+        tmp_path / "bat",
+        dockerenv=False,
+        power_supplies={"BAT0": {"type": "Battery", "status": "Discharging"}},
+    )
+    assert linux_probes.power_status_linux(policy="cloud", root=root_bat, environ={})["ok"] is False
+    assert linux_probes.power_status_linux(policy="cloud", root=root_bat, environ={})["classification"] == "battery"
+
+    # 3. Mains online=1: accepted
+    root_ac = _make_linux_root(
+        tmp_path / "ac",
+        dockerenv=False,
+        power_supplies={"AC": {"type": "Mains", "online": "1"}},
+    )
+    p_ac = linux_probes.power_status_linux(policy="strict", root=root_ac, environ={})
+    assert p_ac["ok"] is True
+    assert p_ac["classification"] == "mains"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows GetSystemPowerStatus regression")
+def test_windows_power_status_regression() -> None:
+    res = rn30k.power_status()
+    assert res["available"] is True
+    assert res["classification"] in ("mains", "battery", "not_applicable_no_system_battery", "unknown_with_battery")
+
+
+def test_platform_paths_and_locks() -> None:
+    with mock.patch.object(rn30k.sys, "platform", "linux"):
+        p_lin = rn30k.paths("/tmp/rn30k_test")
+        assert p_lin["py"].as_posix().endswith("/venv/bin/python")
+        assert rn30k.lock_file().name == "requirements-lock-linux.txt"
+    with mock.patch.object(rn30k.sys, "platform", "win32"):
+        p_win = rn30k.paths("C:/rn30k_test")
+        assert str(p_win["py"]).replace("\\", "/").endswith("/venv/Scripts/python.exe")
+        assert rn30k.lock_file().name == "requirements-lock.txt"
+
+
+def _write_synthetic_run(results: Path, *, platform_val: str = "linux", cloud_power: bool = True,
+                         keep_awake: bool = False, digest: str = "abc123", aborted: bool = False,
+                         oom_detected: bool = False) -> None:
+    results.mkdir(parents=True, exist_ok=True)
+    pw_cls = "not_applicable_cloud_container" if cloud_power else "mains"
+    pw_pol = "cloud" if cloud_power else "strict"
+    pre = {
+        "ok": True,
+        "failed_checks": [],
+        "mode": {"smoke": False, "files": 30000},
+        "checks": {
+            "platform": {"value": platform_val, "ok": True},
+            "power": {"classification": pw_cls, "policy": pw_pol, "ok": True},
+        },
+    }
+    post = {"harness_exit_code": 0, "power": {"classification": pw_cls, "policy": pw_pol, "ok": True}}
+    (results / "preflight.json").write_text(json.dumps(pre), encoding="utf-8")
+    (results / "postflight.json").write_text(json.dumps(post), encoding="utf-8")
+    if oom_detected:
+        (results / "linux_resource_monitor.json").write_text(
+            json.dumps({"anomalies": {"oom_detected": True}, "deltas": {"cgroup_oom_kill": 1}}),
+            encoding="utf-8",
+        )
+
+    names = ["baseline", "intern", "candidate"]
+    rounds = []
+    for r_idx in range(3):
+        order = names[r_idx:] + names[:r_idx]
+        rnd = {}
+        for v in order:
+            rnd[v] = {
+                ph: ({"aborted": "killed"} if aborted and ph == "warm_restart" and v == "baseline" and r_idx == 0 else {
+                    "seconds_to_ready_engine": 1.0,
+                    "waited_for_ac_s": 30.0,
+                    "ac_power": [None, None] if cloud_power else [True, True],
+                    "paging_suspected": False,
+                    "suspended_suspected": False,
+                    "on_battery_suspected": False,
+                    "peak_committed_bytes": 1000,
+                    "available_physical_bytes_at_start": 10000,
+                })
+                for ph in ("uncached", "cold_cached", "warm_restart")
+            }
+            rnd[v]["verification_digests"] = {"warm": digest, "uncached": digest}
+        rounds.append(rnd)
+
+    pins = rn30k.lock_pins(platform_val)
+    data = {
+        "revisions": {n: {"commit": rn30k.EXPECTED["revisions"][n]["commit"], "tree_clean": True, "package_version": "1.2.0"} for n in names},
+        "environment": {
+            "python": "3.12.10",
+            **{m: pins[m] for m in ("numpy", "scipy", "networkx", "pydantic", "pathspec")},
+            "argv": ["--files", "30000", "--profile", "reduced", "--rounds", "3", "--verify", "--component-memory", "--require-ac"],
+        },
+        "runs": {
+            "reduced 30000 files": {
+                "dataset": {"file_count": 30000, "manifest_sha256": rn30k.EXPECTED["datasets"]["reduced 30000 files"]["manifest_sha256"]},
+                "rounds": rounds,
+                "component_memory": {n: {"documents": 30000, "component_bytes": {"a": 1}} for n in names},
+                "conditions": {"keep_awake_requested": keep_awake, "sleep_or_standby_events_during_workload": []},
+                "summary": {"failed_or_aborted": [{"detail": "killed"}] if aborted else [], "verification": [True, True, True], "excluded_phases": []},
+            }
+        },
+    }
+    (results / "stage4_1_benchmark_30k.json").write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_validate_linux_cloud_pass_and_failures(tmp_path: Path) -> None:
+    res_ok = tmp_path / "ok"
+    _write_synthetic_run(res_ok, platform_val="linux", cloud_power=True, keep_awake=False)
+    v_ok = rn30k.validate(res_ok)
+    assert v_ok["status"] == "PASS"
+    assert v_ok["info"]["power_not_applicable_cloud"] is True
+
+    # Dataset checksum mismatch
+    res_ds = tmp_path / "bad_ds"
+    _write_synthetic_run(res_ds, platform_val="linux", cloud_power=True, keep_awake=False)
+    d = json.loads((res_ds / "stage4_1_benchmark_30k.json").read_text(encoding="utf-8"))
+    d["runs"]["reduced 30000 files"]["dataset"]["manifest_sha256"] = "0" * 64
+    (res_ds / "stage4_1_benchmark_30k.json").write_text(json.dumps(d), encoding="utf-8")
+    assert rn30k.validate(res_ds)["status"] == "FAIL"
+
+    # Interrupted child process
+    res_abort = tmp_path / "abort"
+    _write_synthetic_run(res_abort, aborted=True)
+    assert rn30k.validate(res_abort)["status"] == "FAIL"
+
+    # OOM detected in monitor
+    res_oom = tmp_path / "oom"
+    _write_synthetic_run(res_oom, oom_detected=True)
+    v_oom = rn30k.validate(res_oom)
+    assert v_oom["status"] == "FAIL"
+    assert "no_container_oom_events" in v_oom["failed_requirements"]
+
+
+def test_artifact_checksums_roundtrip(tmp_path: Path) -> None:
+    (tmp_path / "a.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("hello", encoding="utf-8")
+    rn30k.write_checksums(tmp_path)
+    sums = (tmp_path / "SHA256SUMS.txt").read_text(encoding="utf-8").strip().splitlines()
+    assert len(sums) == 2
+    for line in sums:
+        digest, name = line.split("  ", 1)
+        assert hashlib.sha256((tmp_path / name).read_bytes()).hexdigest() == digest

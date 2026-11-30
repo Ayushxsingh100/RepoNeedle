@@ -144,5 +144,15 @@
   "laptop_or_battery_present": "--require-ac waits for 30 s of mains power before every phase; a phase that starts or ends on battery is excluded",
   "no_system_battery": "GetSystemPowerStatus BatteryFlag=128 at preflight and postflight: battery state is not applicable; ACLineStatus 1 or 255 accepted and recorded",
   "refused": "ACLineStatus=255 (unknown) on a machine that reports a battery: battery throttling could not be detected, so preflight refuses to start"
+ },
+ "power_policy_linux": {
+  "mains": "/sys/class/power_supply reports Mains online=1 and no discharging battery: accepted",
+  "battery": "/sys/class/power_supply reports a discharging battery: refused",
+  "not_applicable_cloud_container": "Cloud/container environment with no /sys/class/power_supply AC/battery interface, accepted ONLY when --power-policy cloud is explicitly selected; recorded at preflight, postflight and validation",
+  "refused": "Unknown power state on physical/unclassified Linux hardware, or cloud container without --power-policy cloud: refused"
+ },
+ "platform_locks": {
+  "win32": "requirements-lock.txt",
+  "linux": "requirements-lock-linux.txt"
  }
 }
