@@ -121,10 +121,10 @@ jobs:
 
           (cd "$STAGE" && find python wheelhouse benchmark -type f | sort | xargs sha256sum > MANIFEST.sha256)
 
-      - name: Execute offline_bootstrap.py in isolated network namespace (unshare -rn)
+      - name: Execute offline_bootstrap.py in isolated network namespace (sudo unshare -n)
         run: |
           set -euo pipefail
-          unshare -rn python3 /tmp/offline_ds/benchmark/offline_bootstrap.py \
+          sudo unshare -n python3 /tmp/offline_ds/benchmark/offline_bootstrap.py \
             --dataset-dir /tmp/offline_ds \
             --workdir /tmp/offline_work \
             --python-dir /tmp/offline_py \
