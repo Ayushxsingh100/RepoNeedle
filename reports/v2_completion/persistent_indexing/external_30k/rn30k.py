@@ -514,7 +514,12 @@ def validate(results: Path, p=None) -> dict:
     d = json.loads(data_path.read_text(encoding="utf-8"))
     post = json.loads((results / "postflight.json").read_text(encoding="utf-8")) if (results / "postflight.json").exists() else {}
     mon_path = results / "linux_resource_monitor.json"
-    mon = json.loads(mon_path.read_text(encoding="utf-8")) if mon_path.exists() else None
+    mon = None
+    if mon_path.exists():
+        try:
+            mon = json.loads(mon_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            mon = None
     platform_val = pre.get("checks", {}).get("platform", {}).get("value", "win32")
     is_linux = str(platform_val).startswith("linux")
     names = list(EXPECTED["revisions"])
@@ -597,8 +602,9 @@ def validate(results: Path, p=None) -> dict:
     req["no_sleep_or_standby_events"] = cond.get("sleep_or_standby_events_during_workload") == []
     # stage3_benchmark.keep_awake() is Windows-only and returns False on Linux.
     req["keep_awake_requested"] = (cond.get("keep_awake_requested") is False) if is_linux else (cond.get("keep_awake_requested") is True)
-    if mon is not None:
-        req["no_container_oom_events"] = not mon.get("anomalies", {}).get("oom_detected", False)
+    if is_linux:
+        req["linux_monitor_present"] = isinstance(mon, dict) and "anomalies" in mon
+        req["no_container_oom_events"] = bool(isinstance(mon, dict) and not mon.get("anomalies", {}).get("oom_detected", True))
     harness_excluded = run.get("summary", {}).get("excluded_phases", [])
     req["exclusions_consistent_with_harness"] = len(harness_excluded) == len(excluded)
 

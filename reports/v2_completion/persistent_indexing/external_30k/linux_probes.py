@@ -119,42 +119,113 @@ def _ancestor_dirs(base: Path, rel_path: str) -> list[Path]:
     return dirs
 
 
+def parse_mountinfo(raw: str | None) -> dict[str, Any]:
+    """Parse /proc/self/mountinfo for cgroup2 and cgroup v1 controller mount points."""
+    v2_mount: dict[str, str] | None = None
+    v1_mounts: dict[str, dict[str, str]] = {}
+    if not raw:
+        return {"v2": None, "v1": v1_mounts}
+    for line in raw.splitlines():
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        lparts = left.split()
+        rparts = right.split()
+        if len(lparts) < 5 or len(rparts) < 3:
+            continue
+        cg_root = lparts[3]
+        mount_point = lparts[4]
+        fs_type = rparts[0]
+        super_opts = rparts[2].split(",")
+        if fs_type == "cgroup2" and v2_mount is None:
+            v2_mount = {"mount_point": mount_point, "mount_root": cg_root}
+        elif fs_type == "cgroup":
+            for opt in super_opts:
+                if opt in ("memory", "cpu", "cpuacct"):
+                    v1_mounts.setdefault(opt, {"mount_point": mount_point, "mount_root": cg_root})
+    return {"v2": v2_mount, "v1": v1_mounts}
+
+
+def _mount_relative_path(proc_rel: str, mount_root: str) -> tuple[str, bool]:
+    """Adjust /proc/self/cgroup relative path against mountinfo root; detect namespace-hidden ancestors."""
+    p = proc_rel.strip("/")
+    mr = mount_root.strip("/")
+    if not mr:
+        return p, False
+    if p == mr:
+        return "", True
+    if p.startswith(mr + "/"):
+        return p[len(mr) + 1:], True
+    return p, True
+
+
 def discover_cgroups(root: Path = Path("/")) -> dict[str, Any]:
-    """Discover cgroup v2 and/or v1 hierarchy paths for the current process."""
+    """Discover cgroup v2 and/or v1 hierarchy paths using /proc/self/mountinfo and /proc/self/cgroup."""
     cgroup_raw = _read_text(root / "proc/self/cgroup")
     parsed = parse_proc_cgroup(cgroup_raw)
-    v2_base = root / "sys/fs/cgroup"
-    v2_present = "v2" in parsed and (v2_base / "cgroup.controllers").exists()
-    # Fallback: if /sys/fs/cgroup/memory.max exists without cgroup.controllers (minimal container mount)
-    if not v2_present and "v2" in parsed and (v2_base / "memory.max").exists():
-        v2_present = True
+    mountinfo_raw = _read_text(root / "proc/self/mountinfo")
+    mounts = parse_mountinfo(mountinfo_raw)
 
-    v2_rel = parsed.get("v2", "")
+    # Cgroup v2
+    if mounts["v2"] is not None:
+        v2_mp = mounts["v2"]["mount_point"].lstrip("/")
+        v2_base = root / v2_mp if v2_mp else root
+        v2_mr = mounts["v2"]["mount_root"]
+    else:
+        v2_base = root / "sys/fs/cgroup"
+        v2_mr = "/"
+
+    v2_present = "v2" in parsed and ((v2_base / "cgroup.controllers").exists() or (v2_base / "memory.max").exists())
+    v2_raw_rel = parsed.get("v2", "")
+    v2_rel, v2_ns_hidden = _mount_relative_path(v2_raw_rel, v2_mr) if v2_present else ("", False)
     v2_ancestors = _ancestor_dirs(v2_base, v2_rel) if v2_present else []
 
-    v1_mem_base = root / "sys/fs/cgroup/memory"
-    v1_mem_rel = parsed.get("memory", "")
+    # Cgroup v1 memory
+    v1_mem_info = mounts["v1"].get("memory")
+    if v1_mem_info is not None:
+        v1_mem_base = root / v1_mem_info["mount_point"].lstrip("/")
+        v1_mem_mr = v1_mem_info["mount_root"]
+    else:
+        v1_mem_base = root / "sys/fs/cgroup/memory"
+        v1_mem_mr = "/"
     v1_mem_present = "memory" in parsed and v1_mem_base.exists()
+    v1_mem_raw_rel = parsed.get("memory", "")
+    v1_mem_rel, v1_mem_ns_hidden = _mount_relative_path(v1_mem_raw_rel, v1_mem_mr) if v1_mem_present else ("", False)
     v1_mem_ancestors = _ancestor_dirs(v1_mem_base, v1_mem_rel) if v1_mem_present else []
 
-    v1_cpu_base = root / "sys/fs/cgroup/cpu"
-    if not v1_cpu_base.exists() and (root / "sys/fs/cgroup/cpu,cpuacct").exists():
-        v1_cpu_base = root / "sys/fs/cgroup/cpu,cpuacct"
-    v1_cpu_rel = parsed.get("cpu") or parsed.get("cpuacct") or ""
+    # Cgroup v1 cpu
+    v1_cpu_info = mounts["v1"].get("cpu") or mounts["v1"].get("cpuacct")
+    if v1_cpu_info is not None:
+        v1_cpu_base = root / v1_cpu_info["mount_point"].lstrip("/")
+        v1_cpu_mr = v1_cpu_info["mount_root"]
+    else:
+        v1_cpu_base = root / "sys/fs/cgroup/cpu"
+        if not v1_cpu_base.exists() and (root / "sys/fs/cgroup/cpu,cpuacct").exists():
+            v1_cpu_base = root / "sys/fs/cgroup/cpu,cpuacct"
+        v1_cpu_mr = "/"
+    v1_cpu_raw_rel = parsed.get("cpu") or parsed.get("cpuacct") or ""
     v1_cpu_present = ("cpu" in parsed or "cpuacct" in parsed) and v1_cpu_base.exists()
+    v1_cpu_rel, v1_cpu_ns_hidden = _mount_relative_path(v1_cpu_raw_rel, v1_cpu_mr) if v1_cpu_present else ("", False)
     v1_cpu_ancestors = _ancestor_dirs(v1_cpu_base, v1_cpu_rel) if v1_cpu_present else []
 
     return {
         "raw": cgroup_raw,
         "parsed": parsed,
+        "mountinfo_present": mountinfo_raw is not None,
         "v2_present": v2_present,
-        "v2_rel_path": "/" + v2_rel if v2_present else None,
+        "v2_mount_point": str(v2_base),
+        "v2_rel_path": "/" + v2_raw_rel if v2_present else None,
+        "v2_namespace_hidden_ancestors": v2_ns_hidden,
         "v2_ancestors": v2_ancestors,
         "v1_memory_present": v1_mem_present,
-        "v1_memory_rel_path": "/" + v1_mem_rel if v1_mem_present else None,
+        "v1_memory_mount_point": str(v1_mem_base),
+        "v1_memory_rel_path": "/" + v1_mem_raw_rel if v1_mem_present else None,
+        "v1_memory_namespace_hidden_ancestors": v1_mem_ns_hidden,
         "v1_memory_ancestors": v1_mem_ancestors,
         "v1_cpu_present": v1_cpu_present,
-        "v1_cpu_rel_path": "/" + v1_cpu_rel if v1_cpu_present else None,
+        "v1_cpu_mount_point": str(v1_cpu_base),
+        "v1_cpu_rel_path": "/" + v1_cpu_raw_rel if v1_cpu_present else None,
+        "v1_cpu_namespace_hidden_ancestors": v1_cpu_ns_hidden,
         "v1_cpu_ancestors": v1_cpu_ancestors,
     }
 
@@ -223,30 +294,51 @@ def memory_status_linux(root: Path = Path("/")) -> dict[str, Any]:
     cg_psi: dict[str, Any] = {}
     ancestor_limits: list[dict[str, Any]] = []
 
+    headroom_known = True
+    headroom_candidates: list[int] = []
+    namespace_hidden = False
+
     if cg["v2_present"]:
         cgroup_version = "v2"
+        namespace_hidden = cg["v2_namespace_hidden_ancestors"]
         finite_limits: list[int] = []
         finite_highs: list[int] = []
         for d in cg["v2_ancestors"]:
             raw_max = _read_text(d / "memory.max")
             raw_high = _read_text(d / "memory.high")
+            raw_cur = _read_text(d / "memory.current")
             lim = _parse_int(raw_max)
             high = _parse_int(raw_high)
+            cur = _parse_int(raw_cur)
             if raw_max is not None and raw_max != "max" and lim is None:
                 warnings.append(f"malformed_memory_max:{d.name}={raw_max!r}")
+            if raw_cur is not None and cur is None:
+                warnings.append(f"malformed_memory_current:{d.name}={raw_cur!r}")
             if lim is not None:
                 finite_limits.append(lim)
+                if cur is None:
+                    headroom_known = False
+                    warnings.append(f"finite_cgroup_limit_without_current_usage:{d.name or '/'}")
+                    lvl_headroom = None
+                else:
+                    lvl_headroom = max(0, lim - cur)
+                    headroom_candidates.append(lvl_headroom)
+            else:
+                lvl_headroom = None
             if high is not None:
                 finite_highs.append(high)
-            ancestor_limits.append({"path": d.name or "/", "memory_max": raw_max, "memory_high": raw_high})
+            ancestor_limits.append({
+                "path": d.name or "/",
+                "memory_max": raw_max,
+                "memory_high": raw_high,
+                "current_bytes": cur,
+                "headroom_bytes": lvl_headroom,
+            })
         eff_limit = min(finite_limits) if finite_limits else None
         eff_high = min(finite_highs) if finite_highs else None
 
         leaf = cg["v2_ancestors"][0]
-        raw_cur = _read_text(leaf / "memory.current")
-        cg_current = _parse_int(raw_cur)
-        if raw_cur is not None and cg_current is None:
-            warnings.append(f"malformed_memory_current:{raw_cur!r}")
+        cg_current = ancestor_limits[0]["current_bytes"]
         cg_peak = _parse_int(_read_text(leaf / "memory.peak"))
         cg_swap_max = _parse_int(_read_text(leaf / "memory.swap.max"))
         cg_swap_current = _parse_int(_read_text(leaf / "memory.swap.current"))
@@ -257,39 +349,56 @@ def memory_status_linux(root: Path = Path("/")) -> dict[str, Any]:
 
     elif cg["v1_memory_present"]:
         cgroup_version = "v1"
+        namespace_hidden = cg["v1_memory_namespace_hidden_ancestors"]
         finite_limits = []
         for d in cg["v1_memory_ancestors"]:
             raw_lim = _read_text(d / "memory.limit_in_bytes")
+            raw_cur = _read_text(d / "memory.usage_in_bytes")
             lim = _parse_int(raw_lim)
+            cur = _parse_int(raw_cur)
             if raw_lim is not None and lim is None:
                 warnings.append(f"malformed_v1_memory_limit:{d.name}={raw_lim!r}")
-            if lim is not None and lim < CGROUP_V1_UNLIMITED_THRESHOLD:
+            if raw_cur is not None and cur is None:
+                warnings.append(f"malformed_v1_memory_usage:{d.name}={raw_cur!r}")
+            is_finite = lim is not None and lim < CGROUP_V1_UNLIMITED_THRESHOLD
+            if is_finite:
                 finite_limits.append(lim)
-            ancestor_limits.append({"path": d.name or "/", "memory_limit_in_bytes": raw_lim})
+                if cur is None:
+                    headroom_known = False
+                    warnings.append(f"finite_v1_cgroup_limit_without_usage:{d.name or '/'}")
+                    lvl_headroom = None
+                else:
+                    lvl_headroom = max(0, lim - cur)
+                    headroom_candidates.append(lvl_headroom)
+            else:
+                lvl_headroom = None
+            ancestor_limits.append({
+                "path": d.name or "/",
+                "memory_limit_in_bytes": raw_lim,
+                "current_bytes": cur,
+                "headroom_bytes": lvl_headroom,
+            })
         eff_limit = min(finite_limits) if finite_limits else None
 
         leaf = cg["v1_memory_ancestors"][0]
-        cg_current = _parse_int(_read_text(leaf / "memory.usage_in_bytes"))
+        cg_current = ancestor_limits[0]["current_bytes"]
         cg_peak = _parse_int(_read_text(leaf / "memory.max_usage_in_bytes"))
         cg_events = _parse_kv_int(_read_text(leaf / "memory.oom_control"))
         cg_stat_all = _parse_kv_int(_read_text(leaf / "memory.stat"))
         cg_stat = {k: cg_stat_all[k] for k in ("rss", "cache", "swap", "pgfault", "pgmajfault") if k in cg_stat_all}
 
-    # Effective total and conservative available memory
-    headroom_known = True
+    # Effective total and conservative available memory across host + every finite cgroup ancestor
     if host_total is None or host_avail is None:
         eff_total = None
         eff_avail = None
         headroom_known = False
     elif eff_limit is not None:
         eff_total = min(host_total, eff_limit)
-        if cg_current is None:
+        if not headroom_known or not headroom_candidates:
             eff_avail = None
             headroom_known = False
-            warnings.append("finite_cgroup_limit_without_current_usage")
         else:
-            cg_headroom = max(0, eff_limit - cg_current)
-            eff_avail = min(host_avail, cg_headroom)
+            eff_avail = min(host_avail, *headroom_candidates)
     else:
         eff_total = host_total
         eff_avail = host_avail
@@ -298,6 +407,7 @@ def memory_status_linux(root: Path = Path("/")) -> dict[str, Any]:
         "platform": "linux",
         "cgroup_version": cgroup_version,
         "cgroup_rel_path": cg["v2_rel_path"] or cg["v1_memory_rel_path"],
+        "namespace_hidden_ancestors": namespace_hidden,
         "total_bytes": eff_total,
         "available_bytes": eff_avail,
         "headroom_known": headroom_known,

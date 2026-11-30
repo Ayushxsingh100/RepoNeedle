@@ -29,11 +29,11 @@ Inspecting `rn30k.py`, `expected.json`, `requirements-lock.txt`, `verify_dataset
 
 `linux_probes.py` implements container-aware qualification supporting both **cgroup v2** and **cgroup v1**:
 
-- **Hierarchy discovery:** Parses `/proc/self/cgroup` and walks every ancestor directory from the process's cgroup leaf up to `/sys/fs/cgroup` (v2) or `/sys/fs/cgroup/memory` and `/sys/fs/cgroup/cpu` (v1).
-- **Effective memory:** Takes the minimum finite limit across all ancestors (`memory.max` on v2, `memory.limit_in_bytes` < 2^60 on v1), ignoring `"max"`/unlimited sentinels.
-  - `total_bytes = min(host_total_bytes, effective_cgroup_limit_bytes)`
-  - `available_bytes = min(host_available_bytes, max(0, effective_cgroup_limit_bytes - cgroup_current_bytes))`
-  - Enforces **>= 30 GiB effective total** and **>= 16 GiB effective available** (refusing if finite cgroup limit lacks readable `memory.current` or if values are missing/malformed).
+- **Hierarchy discovery:** Parses `/proc/self/mountinfo` and `/proc/self/cgroup` to resolve actual cgroup v2/v1 mount points (never assuming conventional paths) and walks every visible ancestor directory up to the mount root. If a container cgroup namespace hides higher-level ancestors (`mountinfo` root != `/`), `namespace_hidden_ancestors: true` is recorded explicitly.
+- **Effective memory:** For every finite ancestor (and leaf) limit (`memory.max` on v2, `memory.limit_in_bytes` < 2^60 on v1), computes headroom against **that level's own** `memory.current` / `memory.usage_in_bytes`, taking the minimum across host available memory and all finite cgroup levels:
+  - `total_bytes = min(host_total_bytes, min_finite_ancestor_limit_bytes)`
+  - `available_bytes = min(host_available_bytes, *[max(0, lim - cur) for each finite level])`
+  - Enforces **>= 30 GiB effective total** and **>= 16 GiB effective available** (refusing if any finite ancestor/leaf limit lacks readable current usage or if values are missing/malformed).
 - **CPU, quota & throttling:** Records `/proc/cpuinfo` model, `platform.machine()`, `os.sched_getaffinity(0)`, cgroup `cpu.max` / `cfs_quota_us` effective core quota, and `cpu.stat` (`nr_periods`, `nr_throttled`, `throttled_usec`).
 - **Storage:** Checks `/proc/mounts` for mountpoint and `fstype`, performs an explicit write+fsync+read+unlink probe, and flags `capacity_may_reflect_host_backing_store` on `overlay`/`tmpfs`/`fuse.*`.
 - **Background monitor:** `LinuxResourceMonitor` polls cgroup memory, `memory.events` (`oom`, `oom_kill`), `cpu.stat`, `memory.pressure` (PSI), and `/proc/vmstat` (`pswpin`, `pswpout`, `pgmajfault`) every 2 seconds during execution, writing `linux_resource_monitor.json`.
@@ -71,3 +71,19 @@ Offline bootstrap on Kaggle is feasible **only** if a Kaggle Dataset is pre-uplo
 3. `reponeedle_30k.bundle` (`git bundle create`).
 
 With **Internet ON** in Kaggle (the recommended mode), `kaggle_stage4_1_30k.ipynb` provisions Python 3.12.10 via `uv`, clones the port branch, fetches the pinned revisions from GitHub, and installs the hash-verified wheels from PyPI automatically.
+
+## 8. Kaggle Disk Budget and Cleanup Policy (F-06)
+
+| Component | Estimated Peak Footprint | Notes |
+| :--- | :--- | :--- |
+| Git repo + 3 detached worktrees (`60fbfc0`, `643fa22`, `42b59bb`) | ~80–100 MB | Read-only checkouts |
+| `uv` + isolated CPython 3.12.10 | ~120 MB | Installed under `~/.local/share/uv` |
+| Python 3.12.10 `venv` (13 locked packages) | ~400 MB | `numpy`, `scipy`, `pydantic-core`, etc. |
+| 30K reduced corpus (`pristine` + active `variant_repo`) | ~92 MB | 46 MB × 2 |
+| Active SQLite cache + WAL (`variant_cache`) | ~500–600 MB | ~386 MB DB + WAL; cleaned per revision |
+| Temporary files (`workdir/tmp`) & raw results | ~100 MB | JSON, Markdown, logs, monitor |
+| Final compressed archive (`reponeedle_kaggle_results.tar.gz`) | ~10–15 MB | Preserved even on failed smoke run |
+| **Total Peak** | **~1.3–1.5 GiB** | Well within Kaggle's ~20 GiB `/kaggle/working` quota |
+
+- **Backing store vs. quota caveat:** `os.statvfs` / `shutil.disk_usage` on Kaggle `/kaggle/working` reports the host backing filesystem (~2.5 TiB), not the notebook's ~20 GiB quota. `storage_status_linux` explicitly flags `capacity_may_reflect_host_backing_store: true`, and the write/fsync probe verifies only writability, not quota headroom.
+- **Stage 7 cost before smoke run:** Stage 7 regenerates the 30,000-file corpus in a temporary directory (~10–25 s, ~46 MB peak, deleted immediately after hashing) before the 300-file smoke run so any cross-platform digest discrepancy is caught before spending ~23 minutes on the smoke run.

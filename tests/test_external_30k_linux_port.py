@@ -119,10 +119,12 @@ def test_nested_cgroup_v2_ancestor_limit_wins(tmp_path: Path) -> None:
         },
         v2_current=str(1 * GIB),
     )
+    _write(root / "sys/fs/cgroup/kubepods/memory.current", str(10 * GIB) + "\n")
+    _write(root / "sys/fs/cgroup/kubepods/burstable/memory.current", str(5 * GIB) + "\n")
     mem = linux_probes.memory_status_linux(root)
     assert mem["cgroup_limit_bytes"] == 28 * GIB
     assert mem["total_bytes"] == 28 * GIB
-    assert mem["available_bytes"] == 27 * GIB
+    assert mem["available_bytes"] == 23 * GIB
     assert mem["total_bytes"] < 30 * GIB
 
 
@@ -164,7 +166,7 @@ def test_missing_or_malformed_cgroup_files_fail_conservatively(tmp_path: Path) -
     assert mem["headroom_known"] is False
     assert mem["available_bytes"] is None
     assert any("malformed_memory_max" in w for w in mem["warnings"])
-    assert "finite_cgroup_limit_without_current_usage" in mem["warnings"]
+    assert any("finite_cgroup_limit_without_current_usage" in w for w in mem["warnings"])
 
 
 def test_cgroup_v1_limits_and_unlimited_sentinel(tmp_path: Path) -> None:
@@ -257,9 +259,12 @@ def _write_synthetic_run(results: Path, *, platform_val: str = "linux", cloud_po
     post = {"harness_exit_code": 0, "power": {"classification": pw_cls, "policy": pw_pol, "ok": True}}
     (results / "preflight.json").write_text(json.dumps(pre), encoding="utf-8")
     (results / "postflight.json").write_text(json.dumps(post), encoding="utf-8")
-    if oom_detected:
+    if is_linux := (platform_val == "linux"):
         (results / "linux_resource_monitor.json").write_text(
-            json.dumps({"anomalies": {"oom_detected": True}, "deltas": {"cgroup_oom_kill": 1}}),
+            json.dumps({
+                "anomalies": {"oom_detected": oom_detected},
+                "deltas": {"cgroup_oom_kill": 1 if oom_detected else 0},
+            }),
             encoding="utf-8",
         )
 
@@ -343,3 +348,169 @@ def test_artifact_checksums_roundtrip(tmp_path: Path) -> None:
     for line in sums:
         digest, name = line.split("  ", 1)
         assert hashlib.sha256((tmp_path / name).read_bytes()).hexdigest() == digest
+
+
+# ------------------------------------------------------------------------------------------------- F-01 expanded tests
+
+def test_f01_mandatory_ancestor_headroom_counterexample(tmp_path: Path) -> None:
+    """Host 40 GiB avail, parent 30 GiB limit / 22 GiB used, child unlimited (or 30 GiB) / 2 GiB used -> 8 GiB (< 16 GiB -> refused)."""
+    for child_lim in ("max", str(30 * GIB)):
+        root = _make_linux_root(
+            tmp_path / f"case_{child_lim}",
+            mem_total_kb=48 * 1024 * 1024,
+            mem_avail_kb=40 * 1024 * 1024,
+            cgroup_rel="/parent/child",
+            v2_limits={"": ("max", None), "parent": (str(30 * GIB), None), "parent/child": (child_lim, None)},
+            v2_current=str(2 * GIB),
+        )
+        _write(root / "sys/fs/cgroup/parent/memory.current", str(22 * GIB) + "\n")
+        mem = linux_probes.memory_status_linux(root)
+        assert mem["available_bytes"] == 8 * GIB
+        assert mem["total_bytes"] == 30 * GIB
+        assert mem["available_bytes"] < 16 * GIB
+
+
+def test_f01_multiple_nested_finite_limits_and_sibling_usage(tmp_path: Path) -> None:
+    """Multiple finite ancestors + sibling consumption reflected in parent memory.current."""
+    root = _make_linux_root(
+        tmp_path,
+        mem_total_kb=64 * 1024 * 1024,
+        mem_avail_kb=50 * 1024 * 1024,
+        cgroup_rel="/org/team/job",
+        v2_limits={
+            "": ("max", None),
+            "org": (str(40 * GIB), None),
+            "org/team": (str(32 * GIB), None),
+            "org/team/job": (str(30 * GIB), None),
+        },
+        v2_current=str(4 * GIB),
+    )
+    _write(root / "sys/fs/cgroup/org/memory.current", str(30 * GIB) + "\n")       # 10 GiB headroom
+    _write(root / "sys/fs/cgroup/org/team/memory.current", str(20 * GIB) + "\n")  # 12 GiB headroom (sibling uses 16 GiB)
+    mem = linux_probes.memory_status_linux(root)
+    assert mem["total_bytes"] == 30 * GIB
+    assert mem["available_bytes"] == 10 * GIB
+
+
+def test_f01_missing_ancestor_usage_and_usage_exceeding_limit(tmp_path: Path) -> None:
+    # Missing ancestor usage on a finite ancestor limit -> headroom_known False
+    root_miss = _make_linux_root(
+        tmp_path / "miss",
+        cgroup_rel="/parent/child",
+        v2_limits={"": ("max", None), "parent": (str(30 * GIB), None), "parent/child": ("max", None)},
+        v2_current=str(2 * GIB),
+    )
+    mem_miss = linux_probes.memory_status_linux(root_miss)
+    assert mem_miss["headroom_known"] is False
+    assert mem_miss["available_bytes"] is None
+
+    # Usage exceeding configured limit -> 0 headroom
+    root_over = _make_linux_root(
+        tmp_path / "over",
+        cgroup_rel="/parent/child",
+        v2_limits={"": ("max", None), "parent": (str(30 * GIB), None), "parent/child": ("max", None)},
+        v2_current=str(2 * GIB),
+    )
+    _write(root_over / "sys/fs/cgroup/parent/memory.current", str(31 * GIB) + "\n")
+    mem_over = linux_probes.memory_status_linux(root_over)
+    assert mem_over["available_bytes"] == 0
+
+
+def test_f01_nonstandard_mountinfo_and_namespace_hidden_ancestors(tmp_path: Path) -> None:
+    root = tmp_path / "custom_mount"
+    _write(root / "proc/meminfo", f"MemTotal: {48*1024*1024} kB\nMemAvailable: {40*1024*1024} kB\n")
+    _write(root / "proc/self/cgroup", "0::/kubepods/pod123\n")
+    _write(
+        root / "proc/self/mountinfo",
+        "28 21 0:26 /kubepods/pod123 /custom/cg2 rw,nosuid - cgroup2 cgroup2 rw\n",
+    )
+    cg = root / "custom/cg2"
+    _write(cg / "cgroup.controllers", "memory\n")
+    _write(cg / "memory.max", str(30 * GIB) + "\n")
+    _write(cg / "memory.current", str(2 * GIB) + "\n")
+    mem = linux_probes.memory_status_linux(root)
+    assert mem["cgroup_version"] == "v2"
+    assert mem["namespace_hidden_ancestors"] is True
+    assert mem["total_bytes"] == 30 * GIB
+    assert mem["available_bytes"] == 28 * GIB
+
+
+def test_f01_cgroup_v1_hierarchical_ancestor_headroom(tmp_path: Path) -> None:
+    root = tmp_path / "sysroot_v1_hier"
+    _write(root / "proc/meminfo", f"MemTotal: {64 * 1024 * 1024} kB\nMemAvailable: {40 * 1024 * 1024} kB\n")
+    _write(root / "proc/self/cgroup", "2:memory:/parent/child\n")
+    _write(root / "proc/self/mountinfo", "30 21 0:27 / /custom/cg1/memory rw - cgroup cgroup rw,memory\n")
+    mem_base = root / "custom/cg1/memory"
+    _write(mem_base / "memory.limit_in_bytes", "9223372036854771712\n")
+    _write(mem_base / "parent/memory.limit_in_bytes", str(30 * GIB) + "\n")
+    _write(mem_base / "parent/memory.usage_in_bytes", str(22 * GIB) + "\n")
+    _write(mem_base / "parent/child/memory.limit_in_bytes", str(30 * GIB) + "\n")
+    _write(mem_base / "parent/child/memory.usage_in_bytes", str(2 * GIB) + "\n")
+    mem = linux_probes.memory_status_linux(root)
+    assert mem["cgroup_version"] == "v1"
+    assert mem["available_bytes"] == 8 * GIB
+
+
+def test_f01_exact_threshold_boundaries(tmp_path: Path) -> None:
+    # Exactly 30.0 GiB total and 16.0 GiB available -> passes threshold
+    root_ok = _make_linux_root(
+        tmp_path / "ok",
+        cgroup_rel="/",
+        v2_limits={"": (str(30 * GIB), None)},
+        v2_current=str(14 * GIB),
+    )
+    mem_ok = linux_probes.memory_status_linux(root_ok)
+    assert round(mem_ok["total_bytes"] / GIB, 2) >= 30
+    assert round(mem_ok["available_bytes"] / GIB, 2) >= 16
+
+    # 15.9 GiB available -> fails threshold
+    root_low = _make_linux_root(
+        tmp_path / "low",
+        cgroup_rel="/",
+        v2_limits={"": (str(30 * GIB), None)},
+        v2_current=str(int(14.1 * GIB)),
+    )
+    mem_low = linux_probes.memory_status_linux(root_low)
+    assert round(mem_low["available_bytes"] / GIB, 2) < 16
+
+
+# ------------------------------------------------------------------------------------------------- F-03 & F-04 negative tests
+
+def test_f03_windows_validation_regression(tmp_path: Path) -> None:
+    # Old valid Windows run (keep_awake_requested=True, no linux_resource_monitor.json) -> PASS
+    win_ok = tmp_path / "win_ok"
+    _write_synthetic_run(win_ok, platform_val="win32", cloud_power=False, keep_awake=True)
+    assert rn30k.validate(win_ok)["status"] == "PASS"
+
+    # Old invalid Windows run (keep_awake_requested=False) -> FAIL
+    win_bad = tmp_path / "win_bad"
+    _write_synthetic_run(win_bad, platform_val="win32", cloud_power=False, keep_awake=False)
+    v_bad = rn30k.validate(win_bad)
+    assert v_bad["status"] == "FAIL"
+    assert "keep_awake_requested" in v_bad["failed_requirements"]
+
+
+def test_f04_negative_validator_checks(tmp_path: Path) -> None:
+    # 1. Missing linux_resource_monitor.json on Linux -> FAIL
+    no_mon = tmp_path / "no_mon"
+    _write_synthetic_run(no_mon, platform_val="linux", cloud_power=True, keep_awake=False)
+    (no_mon / "linux_resource_monitor.json").unlink()
+    v_nomon = rn30k.validate(no_mon)
+    assert v_nomon["status"] == "FAIL"
+    assert "linux_monitor_present" in v_nomon["failed_requirements"]
+
+    # 2. Smoke run cannot produce full PASS
+    smoke = tmp_path / "smoke"
+    _write_synthetic_run(smoke, platform_val="linux", cloud_power=True, keep_awake=False)
+    pre = json.loads((smoke / "preflight.json").read_text(encoding="utf-8"))
+    pre["mode"] = {"smoke": True, "files": 300}
+    (smoke / "preflight.json").write_text(json.dumps(pre), encoding="utf-8")
+    (smoke / "stage4_1_benchmark_30k.json").rename(smoke / "stage4_1_benchmark_smoke.json")
+    v_smoke = rn30k.validate(smoke)
+    assert v_smoke["status"] != "PASS"
+    assert v_smoke["status"].startswith("SMOKE_")
+
+    # 3. Missing result JSON -> FAIL
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert rn30k.validate(empty)["status"] == "FAIL"

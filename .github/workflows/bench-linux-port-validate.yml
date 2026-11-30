@@ -1,0 +1,84 @@
+name: Bench Linux Port Validation (Stage 4.1)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - bench/stage4.1-kaggle-linux
+
+jobs:
+  validate-linux-port:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
+      - name: Install uv and provision CPython 3.12.10
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/uv" python install 3.12.10
+          PY312="$("$HOME/.local/bin/uv" python find 3.12.10)"
+          echo "PY312=$PY312" >> "$GITHUB_ENV"
+          "$PY312" -VV
+
+      - name: Run unit and validator tests under CPython 3.12.10
+        run: |
+          uv venv --python "$PY312" /tmp/pytest_venv
+          uv pip install --python /tmp/pytest_venv/bin/python pytest
+          /tmp/pytest_venv/bin/python -m pytest tests/test_external_30k_linux_port.py -v
+
+      - name: Live Linux /proc and /sys probe validation
+        run: |
+          "$PY312" -c '
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "reports/v2_completion/persistent_indexing/external_30k")
+          import linux_probes
+          out = {
+              "cgroups": {k: v for k, v in linux_probes.discover_cgroups().items() if not k.endswith("ancestors")},
+              "memory": linux_probes.memory_status_linux(),
+              "cpu": linux_probes.cpu_info_linux(),
+              "env": linux_probes.execution_environment_linux(),
+              "power_strict": linux_probes.power_status_linux(policy="strict"),
+              "power_cloud": linux_probes.power_status_linux(policy="cloud"),
+              "storage": linux_probes.storage_status_linux(Path("/tmp/rn_probe_w"), Path("/tmp/rn_probe_t"), 1 << 30),
+          }
+          print(json.dumps(out, indent=2, default=str))
+          assert out["memory"]["total_bytes"] > 0
+          assert out["storage"]["writable"] is True
+          '
+
+      - name: Setup isolated worktrees and hash-locked Linux venv
+        run: |
+          "$PY312" reports/v2_completion/persistent_indexing/external_30k/rn30k.py setup \
+            --workdir /tmp/rn30k_ci \
+            --python "$PY312" \
+            --source github
+          cat /tmp/rn30k_ci/setup.json
+
+      - name: Verify child-process isolation, lock pins, and 10K dataset digest on Linux
+        run: |
+          /tmp/rn30k_ci/venv/bin/python -c '
+          import json, sys
+          sys.path.insert(0, "reports/v2_completion/persistent_indexing/external_30k")
+          import rn30k
+          p = rn30k.paths("/tmp/rn30k_ci")
+          deps = rn30k.check_dependencies()
+          revs = rn30k.check_revisions(p)
+          imps = rn30k.check_imports(p)
+          print(json.dumps({"deps": deps["ok"], "revs": revs["ok"], "imports": imps}, indent=2))
+          assert deps["ok"] and revs["ok"] and imps["ok"]
+          '
+          /tmp/rn30k_ci/venv/bin/python reports/v2_completion/persistent_indexing/external_30k/verify_datasets.py \
+            --candidate-root /tmp/rn30k_ci/trees/stage4_1_42b59bb \
+            --workload "reduced 10000" \
+            --out /tmp/rn30k_ci/dataset_10k_linux.json
+          cat /tmp/rn30k_ci/dataset_10k_linux.json
+          /tmp/rn30k_ci/venv/bin/python -c '
+          import json
+          from pathlib import Path
+          d = json.loads(Path("/tmp/rn30k_ci/dataset_10k_linux.json").read_text())
+          assert d["all_match"] is True
+          '
