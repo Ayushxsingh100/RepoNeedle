@@ -27,7 +27,7 @@ jobs:
         run: |
           uv venv --python "$PY312" /tmp/pytest_venv
           uv pip install --python /tmp/pytest_venv/bin/python pytest
-          /tmp/pytest_venv/bin/python -m pytest tests/test_external_30k_linux_port.py -v
+          /tmp/pytest_venv/bin/python -m pytest tests/test_external_30k_linux_port.py tests/test_offline_bootstrap.py -v
 
       - name: Live Linux /proc and /sys probe validation
         run: |
@@ -82,3 +82,54 @@ jobs:
           d = json.loads(Path("/tmp/rn30k_ci/dataset_10k_linux.json").read_text())
           assert d["all_match"] is True
           '
+
+  validate-offline-package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Stage offline dataset (acquisition step)
+        run: |
+          set -euo pipefail
+          STAGE=/tmp/offline_ds
+          mkdir -p "$STAGE/python" "$STAGE/wheelhouse" "$STAGE/benchmark"
+
+          PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20250529/cpython-3.12.10%2B20250529-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+          curl -fsSL "$PY_URL" -o "$STAGE/python/cpython-3.12.10+20250529-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+          curl -fsSL "${PY_URL}.sha256" -o "$STAGE/python/cpython-3.12.10+20250529-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz.sha256"
+
+          python3 -m pip download --dest "$STAGE/wheelhouse" --only-binary=:all: \
+            --python-version 3.12 --platform manylinux_2_28_x86_64 --platform manylinux_2_27_x86_64 \
+            --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 --abi cp312 --no-deps \
+            -r reports/v2_completion/persistent_indexing/external_30k/requirements-lock-linux.txt
+
+          cp reports/v2_completion/persistent_indexing/external_30k/* "$STAGE/benchmark/"
+
+          git remote add upstream_ci https://github.com/krishika08/RepoNeedle.git
+          git fetch -q upstream_ci main stage4/large-repo-scalability stage4.1/shared-feature-dictionary
+          git update-ref refs/remotes/origin/main 60fbfc072dcb35209aaea113ecd4162a9092a432
+          git update-ref refs/remotes/origin/stage4/large-repo-scalability 643fa228a9ca01cf0088aa078f20856d77a4790e
+          git update-ref refs/remotes/origin/stage4.1/shared-feature-dictionary 42b59bb13fab027e104e31f3faf22d6069f9310c
+          git bundle create "$STAGE/benchmark/reponeedle_30k.bundle" \
+            refs/remotes/origin/main \
+            refs/remotes/origin/stage4/large-repo-scalability \
+            refs/remotes/origin/stage4.1/shared-feature-dictionary
+
+          (cd "$STAGE" && find python wheelhouse benchmark -type f | sort | xargs sha256sum > MANIFEST.sha256)
+
+      - name: Execute offline_bootstrap.py in isolated network namespace (unshare -rn)
+        run: |
+          set -euo pipefail
+          unshare -rn python3 /tmp/offline_ds/benchmark/offline_bootstrap.py \
+            --dataset-dir /tmp/offline_ds \
+            --workdir /tmp/offline_work \
+            --python-dir /tmp/offline_py \
+            --power-policy cloud \
+            --skip-smoke
+          ls -lh /tmp/reponeedle_offline_smoke_results.tar.gz*
+          cat /tmp/offline_work/setup.json
+          cat /tmp/offline_work/dataset_30k_verify.json
