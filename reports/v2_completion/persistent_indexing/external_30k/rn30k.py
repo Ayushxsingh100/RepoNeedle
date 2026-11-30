@@ -18,6 +18,7 @@ import ctypes
 import datetime
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -333,21 +334,30 @@ def preflight(p: dict, results: Path, smoke_files=None, power_policy: str = "aut
     checks["power"] = pw
     mem = memory_status()
     req = EXPECTED["memory_requirements"]
-    total_gib = round(mem["total_bytes"] / GIB, 2) if mem.get("total_bytes") is not None else None
-    avail_gib = round(mem["available_bytes"] / GIB, 2) if mem.get("available_bytes") is not None else None
+    req_total_bytes = (req["minimum_total_ram_gib"] - 2) * GIB  # a "32 GB" machine reports ~31.7 GiB
+    req_avail_bytes = req["minimum_available_gib_before_start"] * GIB
+    total_bytes = mem.get("total_bytes")
+    avail_bytes = mem.get("available_bytes")
+    total_gib = round(total_bytes / GIB, 2) if total_bytes is not None else None
+    avail_gib = round(avail_bytes / GIB, 2) if avail_bytes is not None else None
+    limit_ok = mem.get("limit_known", True)
     headroom_ok = mem.get("headroom_known", True)
-    checks["memory"] = {"total_gib": total_gib, "available_gib": avail_gib,
-                        "required_total_gib": req["minimum_total_ram_gib"] - 2,  # a "32 GB" machine reports ~31.7 GiB
+    checks["memory"] = {"total_bytes": total_bytes, "available_bytes": avail_bytes,
+                        "required_total_bytes": req_total_bytes, "required_available_bytes": req_avail_bytes,
+                        "total_gib": total_gib, "available_gib": avail_gib,
+                        "required_total_gib": req["minimum_total_ram_gib"] - 2,
                         "required_available_gib": req["minimum_available_gib_before_start"],
+                        "limit_known": limit_ok,
                         "headroom_known": headroom_ok,
                         "cgroup_version": mem.get("cgroup_version"),
                         "cgroup_limit_gib": round(mem["cgroup_limit_bytes"] / GIB, 2) if mem.get("cgroup_limit_bytes") is not None else None,
                         "warnings": mem.get("warnings", [])}
     checks["memory"]["ok"] = bool(smoke_files) or (
-        headroom_ok
-        and total_gib is not None and avail_gib is not None
-        and total_gib >= checks["memory"]["required_total_gib"]
-        and avail_gib >= checks["memory"]["required_available_gib"])
+        limit_ok
+        and headroom_ok
+        and total_bytes is not None and avail_bytes is not None
+        and total_bytes >= req_total_bytes
+        and avail_bytes >= req_avail_bytes)
     if smoke_files:
         checks["memory"]["not_enforced"] = "smoke run"
     if sys.platform.startswith("linux"):
@@ -499,6 +509,72 @@ def write_checksums(results: Path) -> None:
 
 # ------------------------------------------------------------------------------------------------- validation
 
+def _parse_utc(ts: object) -> datetime.datetime | None:
+    if not isinstance(ts, str) or not ts:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _is_nonneg_num(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+
+
+def _validate_linux_monitor(mon: object, cond: dict) -> tuple[bool, bool, dict]:
+    """Validate LinuxResourceMonitor telemetry structure, timestamps, counters, and OOM state."""
+    detail: dict = {}
+    if not isinstance(mon, dict):
+        return False, False, {"reason": "missing_or_invalid_json"}
+    s_ts = _parse_utc(mon.get("started_utc"))
+    e_ts = _parse_utc(mon.get("ended_utc"))
+    samples = mon.get("samples")
+    start_snap = mon.get("start_snapshot")
+    end_snap = mon.get("end_snapshot")
+    errors = mon.get("errors")
+    decreases = mon.get("counter_decreases")
+    anomalies = mon.get("anomalies")
+    deltas = mon.get("deltas")
+
+    ts_ok = s_ts is not None and e_ts is not None and s_ts <= e_ts
+    c_start = _parse_utc(cond.get("started_utc"))
+    c_end = _parse_utc(cond.get("ended_utc"))
+    if ts_ok and c_start is not None and c_end is not None:
+        tol = datetime.timedelta(seconds=60)
+        ts_ok = (s_ts <= c_end + tol) and (e_ts >= c_start - tol)
+
+    samples_ok = isinstance(samples, int) and not isinstance(samples, bool) and samples >= 1
+    snaps_ok = (
+        isinstance(start_snap, dict) and isinstance(end_snap, dict)
+        and _parse_utc(start_snap.get("utc")) is not None
+        and _parse_utc(end_snap.get("utc")) is not None
+    )
+    errors_ok = errors == []
+    decreases_ok = decreases == []
+
+    # Verify at least one real OOM counter source is present and integer-typed in both snapshots without decrease
+    oom_sources = 0
+    oom_increase = False
+    if snaps_ok:
+        for sec, key in (("cgroup_events", "oom"), ("cgroup_events", "oom_kill"), ("vmstat", "oom_kill")):
+            sv = start_snap.get(sec, {}).get(key) if isinstance(start_snap.get(sec), dict) else None
+            ev = end_snap.get(sec, {}).get(key) if isinstance(end_snap.get(sec), dict) else None
+            if isinstance(sv, int) and not isinstance(sv, bool) and isinstance(ev, int) and not isinstance(ev, bool) and sv >= 0 and ev >= 0:
+                oom_sources += 1
+                if ev < sv:
+                    decreases_ok = False
+                elif ev > sv:
+                    oom_increase = True
+
+    counters_ok = mon.get("oom_counters_present") is True and oom_sources >= 1 and isinstance(deltas, dict) and isinstance(anomalies, dict)
+    valid = bool(ts_ok and samples_ok and snaps_ok and errors_ok and decreases_ok and counters_ok)
+    no_oom = bool(valid and not oom_increase and anomalies.get("oom_detected") is False)
+    detail = {"ts_ok": ts_ok, "samples_ok": samples_ok, "snaps_ok": snaps_ok, "errors_ok": errors_ok,
+              "decreases_ok": decreases_ok, "counters_ok": counters_ok, "oom_increase": oom_increase}
+    return valid, no_oom, detail
+
+
 def validate(results: Path, p=None) -> dict:
     """Independent checks of a finished run. Never modifies the harness output."""
     req, info, excluded = {}, {}, []
@@ -520,8 +596,9 @@ def validate(results: Path, p=None) -> dict:
             mon = json.loads(mon_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             mon = None
-    platform_val = pre.get("checks", {}).get("platform", {}).get("value", "win32")
-    is_linux = str(platform_val).startswith("linux")
+    platform_val = pre.get("checks", {}).get("platform", {}).get("value")
+    is_linux = isinstance(platform_val, str) and platform_val.startswith("linux")
+    is_win = platform_val == "win32"
     names = list(EXPECTED["revisions"])
 
     revs = d.get("revisions", {})
@@ -530,8 +607,10 @@ def validate(results: Path, p=None) -> dict:
     req["revisions_clean"] = all(revs.get(n, {}).get("tree_clean") is True for n in names)
     req["package_versions"] = all(revs.get(n, {}).get("package_version") == "1.2.0" for n in names)
     env = d.get("environment", {})
+    env_plat = str(env.get("platform") or "")
+    req["platform_consistent"] = (is_win and "Windows" in env_plat) or (is_linux and "Linux" in env_plat)
     req["python_version"] = env.get("python") == EXPECTED["python"]["version"]
-    pins = lock_pins(platform_val)
+    pins = lock_pins(platform_val if isinstance(platform_val, str) else "win32")
     req["dependency_versions"] = all(env.get(m) == pins.get(m) for m in ("numpy", "scipy", "networkx", "pydantic", "pathspec"))
     argv = env.get("argv", [])
 
@@ -541,14 +620,16 @@ def validate(results: Path, p=None) -> dict:
                               and value("--files") == str(n_files) and value("--rounds") == "3"
                               and value("--profile") == "reduced")
     req["preflight_passed"] = bool(pre.get("ok"))
+    req["postflight_completed"] = bool(post) and post.get("harness_exit_code") == 0 and isinstance(post.get("power"), dict)
 
     run = d.get("runs", {}).get(workload)
-    req["workload_present"] = run is not None and list(d.get("runs", {})) == [workload]
+    req["workload_present"] = run is not None and list(d.get("runs", {})) == [workload] and (True if smoke else n_files == FULL_FILES)
     run = run or {}
     m = run.get("dataset", {})
     exp_ds = EXPECTED["datasets"].get(workload)
     req["dataset_manifest"] = m.get("file_count") == n_files and (
-        True if smoke else exp_ds is not None and m.get("manifest_sha256") == exp_ds["manifest_sha256"])
+        True if smoke else exp_ds is not None and m.get("manifest_sha256") == exp_ds["manifest_sha256"]
+        and m.get("dataset_id") == exp_ds["dataset_id"])
     info["dataset_manifest_sha256"] = m.get("manifest_sha256")
     rounds = run.get("rounds", [])
     req["three_rounds"] = len(rounds) == 3
@@ -556,10 +637,12 @@ def validate(results: Path, p=None) -> dict:
     req["revisions_rotated"] = len({o[0] for o in orders if o}) == len(rounds) and all(sorted(o) == sorted(names) for o in orders)
 
     phases = ("uncached", "cold_cached", "warm_restart")
+    required_phase_nums = ("seconds_to_ready_engine", "peak_rss_bytes", "peak_committed_bytes",
+                           "available_physical_bytes_at_start", "max_heartbeat_gap_s", "waited_for_ac_s")
     complete, digests = True, []
     pre_pw = pre.get("checks", {}).get("power", {})
     post_pw = post.get("power", {})
-    na_power_win = (not is_linux
+    na_power_win = (is_win
                     and pre_pw.get("classification") == "not_applicable_no_system_battery"
                     and post_pw.get("classification") == "not_applicable_no_system_battery")
     na_power_cloud = (is_linux
@@ -574,13 +657,13 @@ def validate(results: Path, p=None) -> dict:
             ph = r.get(n, {})
             for phase in phases:
                 x = ph.get(phase)
-                if not isinstance(x, dict) or "seconds_to_ready_engine" not in x:
+                if not isinstance(x, dict) or not all(_is_nonneg_num(x.get(f)) for f in required_phase_nums):
                     complete = False
                     continue
-                if "waited_for_ac_s" not in x:
-                    complete = False                     # --require-ac did not run before this phase
-                ac = x.get("ac_power", [])
-                if not (all(v is True for v in ac) or (na_power and all(v in (True, None) for v in ac))):
+                ac = x.get("ac_power")
+                if not isinstance(ac, list) or len(ac) != 2 or not (
+                    all(v is True for v in ac) or (na_power and all(v in (True, None) for v in ac))
+                ):
                     unreliable_power.append({"round": i, "variant": n, "phase": phase, "ac_power": ac})
                 flags = {f: bool(x.get(f)) for f in ("paging_suspected", "suspended_suspected", "on_battery_suspected")}
                 if any(flags.values()):
@@ -603,8 +686,10 @@ def validate(results: Path, p=None) -> dict:
     # stage3_benchmark.keep_awake() is Windows-only and returns False on Linux.
     req["keep_awake_requested"] = (cond.get("keep_awake_requested") is False) if is_linux else (cond.get("keep_awake_requested") is True)
     if is_linux:
-        req["linux_monitor_present"] = isinstance(mon, dict) and "anomalies" in mon
-        req["no_container_oom_events"] = bool(isinstance(mon, dict) and not mon.get("anomalies", {}).get("oom_detected", True))
+        mon_valid, mon_no_oom, mon_detail = _validate_linux_monitor(mon, cond)
+        req["linux_monitor_valid"] = mon_valid
+        req["no_container_oom_events"] = mon_no_oom
+        info["linux_monitor_validation"] = mon_detail
     harness_excluded = run.get("summary", {}).get("excluded_phases", [])
     req["exclusions_consistent_with_harness"] = len(harness_excluded) == len(excluded)
 

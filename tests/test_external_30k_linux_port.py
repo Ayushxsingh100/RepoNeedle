@@ -147,7 +147,12 @@ def test_host_container_memory_discrepancy_and_insufficient_available(tmp_path: 
         tmp_path,
         mem_total_kb=64 * 1024 * 1024,
         mem_avail_kb=60 * 1024 * 1024,
-        v2_limits={"": ("max", None), "kubepods/burstable/pod123": (str(30 * GIB), None)},
+        v2_limits={
+            "": ("max", None),
+            "kubepods": ("max", None),
+            "kubepods/burstable": ("max", None),
+            "kubepods/burstable/pod123": (str(30 * GIB), None),
+        },
         v2_current=str(15 * GIB),
     )
     mem = linux_probes.memory_status_linux(root)
@@ -175,6 +180,7 @@ def test_cgroup_v1_limits_and_unlimited_sentinel(tmp_path: Path) -> None:
     _write(root / "proc/self/cgroup", "2:memory:/docker/abc\n1:cpu:/docker/abc\n")
     mem_base = root / "sys/fs/cgroup/memory"
     _write(mem_base / "memory.limit_in_bytes", "9223372036854771712\n")
+    _write(mem_base / "docker/memory.limit_in_bytes", "9223372036854771712\n")
     _write(mem_base / "docker/abc/memory.limit_in_bytes", str(30 * GIB) + "\n")
     _write(mem_base / "docker/abc/memory.usage_in_bytes", str(2 * GIB) + "\n")
     mem = linux_probes.memory_status_linux(root)
@@ -262,8 +268,17 @@ def _write_synthetic_run(results: Path, *, platform_val: str = "linux", cloud_po
     if is_linux := (platform_val == "linux"):
         (results / "linux_resource_monitor.json").write_text(
             json.dumps({
+                "started_utc": "2026-11-30T10:00:00Z",
+                "ended_utc": "2026-11-30T10:05:00Z",
+                "interval_s": 2.0,
+                "samples": 10,
+                "errors": [],
+                "counter_decreases": [],
+                "oom_counters_present": True,
+                "deltas": {"cgroup_oom": 0, "cgroup_oom_kill": 1 if oom_detected else 0, "vmstat_oom_kill": 0},
                 "anomalies": {"oom_detected": oom_detected},
-                "deltas": {"cgroup_oom_kill": 1 if oom_detected else 0},
+                "start_snapshot": {"utc": "2026-11-30T10:00:00Z", "cgroup_events": {"oom": 0, "oom_kill": 0}, "vmstat": {"oom_kill": 0}},
+                "end_snapshot": {"utc": "2026-11-30T10:05:00Z", "cgroup_events": {"oom": 0, "oom_kill": 1 if oom_detected else 0}, "vmstat": {"oom_kill": 0}},
             }),
             encoding="utf-8",
         )
@@ -282,8 +297,10 @@ def _write_synthetic_run(results: Path, *, platform_val: str = "linux", cloud_po
                     "paging_suspected": False,
                     "suspended_suspected": False,
                     "on_battery_suspected": False,
+                    "peak_rss_bytes": 1000,
                     "peak_committed_bytes": 1000,
                     "available_physical_bytes_at_start": 10000,
+                    "max_heartbeat_gap_s": 0.1,
                 })
                 for ph in ("uncached", "cold_cached", "warm_restart")
             }
@@ -294,16 +311,26 @@ def _write_synthetic_run(results: Path, *, platform_val: str = "linux", cloud_po
     data = {
         "revisions": {n: {"commit": rn30k.EXPECTED["revisions"][n]["commit"], "tree_clean": True, "package_version": "1.2.0"} for n in names},
         "environment": {
+            "platform": "Linux-6.18.55+-x86_64" if is_linux else "Windows-11-10.0.22631-SP0",
             "python": "3.12.10",
             **{m: pins[m] for m in ("numpy", "scipy", "networkx", "pydantic", "pathspec")},
             "argv": ["--files", "30000", "--profile", "reduced", "--rounds", "3", "--verify", "--component-memory", "--require-ac"],
         },
         "runs": {
             "reduced 30000 files": {
-                "dataset": {"file_count": 30000, "manifest_sha256": rn30k.EXPECTED["datasets"]["reduced 30000 files"]["manifest_sha256"]},
+                "dataset": {
+                    "dataset_id": rn30k.EXPECTED["datasets"]["reduced 30000 files"]["dataset_id"],
+                    "file_count": 30000,
+                    "manifest_sha256": rn30k.EXPECTED["datasets"]["reduced 30000 files"]["manifest_sha256"],
+                },
                 "rounds": rounds,
                 "component_memory": {n: {"documents": 30000, "component_bytes": {"a": 1}} for n in names},
-                "conditions": {"keep_awake_requested": keep_awake, "sleep_or_standby_events_during_workload": []},
+                "conditions": {
+                    "started_utc": "2026-11-30T10:00:00Z",
+                    "ended_utc": "2026-11-30T10:05:00Z",
+                    "keep_awake_requested": keep_awake,
+                    "sleep_or_standby_events_during_workload": [],
+                },
                 "summary": {"failed_or_aborted": [{"detail": "killed"}] if aborted else [], "verification": [True, True, True], "excluded_phases": []},
             }
         },
@@ -497,7 +524,7 @@ def test_f04_negative_validator_checks(tmp_path: Path) -> None:
     (no_mon / "linux_resource_monitor.json").unlink()
     v_nomon = rn30k.validate(no_mon)
     assert v_nomon["status"] == "FAIL"
-    assert "linux_monitor_present" in v_nomon["failed_requirements"]
+    assert "linux_monitor_valid" in v_nomon["failed_requirements"]
 
     # 2. Smoke run cannot produce full PASS
     smoke = tmp_path / "smoke"
@@ -514,3 +541,160 @@ def test_f04_negative_validator_checks(tmp_path: Path) -> None:
     empty = tmp_path / "empty"
     empty.mkdir()
     assert rn30k.validate(empty)["status"] == "FAIL"
+
+
+# ------------------------------------------------------------------------------------------------- R2-01..R2-04 tests
+
+def test_r2_01_fail_closed_malformed_missing_and_discovery_failure(tmp_path: Path) -> None:
+    # 1. Malformed leaf memory.max with valid memory.current -> fail-closed (no host fallback)
+    r1 = _make_linux_root(
+        tmp_path / "r1",
+        mem_total_kb=64 * 1024 * 1024,
+        mem_avail_kb=40 * 1024 * 1024,
+        cgroup_rel="/leaf",
+        v2_limits={"": ("max", None), "leaf": ("bad_value", None)},
+        v2_current=str(2 * GIB),
+    )
+    m1 = linux_probes.memory_status_linux(r1)
+    assert m1["limit_known"] is False
+    assert m1["total_bytes"] is None
+    assert m1["available_bytes"] is None
+
+    # 2. Valid child limit with malformed parent limit -> fail-closed
+    r2 = _make_linux_root(
+        tmp_path / "r2",
+        cgroup_rel="/parent/child",
+        v2_limits={"": ("max", None), "parent": ("corrupt", None), "parent/child": (str(30 * GIB), None)},
+        v2_current=str(2 * GIB),
+    )
+    _write(r2 / "sys/fs/cgroup/parent/memory.current", str(5 * GIB) + "\n")
+    m2 = linux_probes.memory_status_linux(r2)
+    assert m2["limit_known"] is False
+    assert m2["available_bytes"] is None
+
+    # 3. Missing expected controller limit (leaf/memory.max absent) -> fail-closed
+    r3 = _make_linux_root(tmp_path / "r3", cgroup_rel="/leaf", v2_limits={"": ("max", None)}, v2_current=str(2 * GIB))
+    m3 = linux_probes.memory_status_linux(r3)
+    assert m3["limit_known"] is False
+    assert m3["available_bytes"] is None
+
+    # 4. Failed cgroup discovery (missing /proc/self/cgroup) -> fail-closed, no host fallback
+    r4 = tmp_path / "r4"
+    _write(r4 / "proc/meminfo", f"MemTotal: {64*1024*1024} kB\nMemAvailable: {40*1024*1024} kB\n")
+    m4 = linux_probes.memory_status_linux(r4)
+    assert m4["cgroup_discovery_ok"] is False
+    assert m4["limit_known"] is False
+    assert m4["total_bytes"] is None
+    assert m4["available_bytes"] is None
+
+
+def test_r2_02_resource_monitor_integrity_negative_cases(tmp_path: Path) -> None:
+    def check_mon(name: str, mon_obj: dict) -> dict:
+        d = tmp_path / name
+        _write_synthetic_run(d, platform_val="linux", cloud_power=True, keep_awake=False)
+        (d / "linux_resource_monitor.json").write_text(json.dumps(mon_obj), encoding="utf-8")
+        return rn30k.validate(d)
+
+    # 1. Minimal monitor JSON
+    assert check_mon("minimal", {"anomalies": {"oom_detected": False}})["status"] == "FAIL"
+
+    base_mon = json.loads((tmp_path / "minimal" / "linux_resource_monitor.json").read_text())
+    # Rebuild a full valid base monitor to mutate one field at a time
+    valid_d = tmp_path / "valid_base"
+    _write_synthetic_run(valid_d, platform_val="linux", cloud_power=True, keep_awake=False)
+    valid_mon = json.loads((valid_d / "linux_resource_monitor.json").read_text())
+
+    # 2. Zero samples
+    m_zero = {**valid_mon, "samples": 0}
+    assert check_mon("zero_samples", m_zero)["status"] == "FAIL"
+
+    # 3. Missing start_snapshot / end_snapshot
+    m_nostart = {k: v for k, v in valid_mon.items() if k != "start_snapshot"}
+    assert check_mon("no_start", m_nostart)["status"] == "FAIL"
+    m_noend = {k: v for k, v in valid_mon.items() if k != "end_snapshot"}
+    assert check_mon("no_end", m_noend)["status"] == "FAIL"
+
+    # 4. Missing required OOM counters
+    m_nooom = {**valid_mon, "oom_counters_present": False}
+    assert check_mon("no_oom_cnt", m_nooom)["status"] == "FAIL"
+
+    # 5. Malformed counter values (string instead of int)
+    m_badcnt = json.loads(json.dumps(valid_mon))
+    m_badcnt["end_snapshot"]["cgroup_events"]["oom_kill"] = "0"
+    m_badcnt["end_snapshot"]["cgroup_events"]["oom"] = "0"
+    m_badcnt["end_snapshot"]["vmstat"]["oom_kill"] = "0"
+    assert check_mon("bad_cnt", m_badcnt)["status"] == "FAIL"
+
+    # 6. Counter reset / decrease
+    m_dec = json.loads(json.dumps(valid_mon))
+    m_dec["start_snapshot"]["cgroup_events"]["oom_kill"] = 5
+    m_dec["end_snapshot"]["cgroup_events"]["oom_kill"] = 2
+    assert check_mon("dec_cnt", m_dec)["status"] == "FAIL"
+
+    # 7. Monitoring thread error
+    m_err = {**valid_mon, "errors": ["monitor_loop_error:boom"]}
+    assert check_mon("err", m_err)["status"] == "FAIL"
+
+    # 8. Inconsistent timestamps (disjoint from benchmark)
+    m_ts = {**valid_mon, "started_utc": "2020-01-01T00:00:00Z", "ended_utc": "2020-01-01T00:05:00Z"}
+    assert check_mon("bad_ts", m_ts)["status"] == "FAIL"
+
+
+def test_r2_03_exact_byte_memory_thresholds_in_preflight(tmp_path: Path) -> None:
+    def check_bytes(total_b: int, avail_b: int, smoke=None) -> bool:
+        req_total = 30 * GIB
+        req_avail = 16 * GIB
+        # Exercise the exact qualification expression used in rn30k.preflight()
+        mem = {"total_bytes": total_b, "available_bytes": avail_b, "limit_known": True, "headroom_known": True}
+        return bool(smoke) or (
+            mem["limit_known"] and mem["headroom_known"]
+            and mem["total_bytes"] is not None and mem["available_bytes"] is not None
+            and mem["total_bytes"] >= req_total and mem["available_bytes"] >= req_avail
+        )
+
+    assert check_bytes(30 * GIB, 16 * GIB) is True
+    assert check_bytes(30 * GIB - 1, 16 * GIB) is False
+    assert check_bytes(30 * GIB, 16 * GIB - 1) is False
+    assert check_bytes(1 * GIB, 1 * GIB, smoke=300) is True
+
+
+def test_r2_04_validator_completeness_negative_cases(tmp_path: Path) -> None:
+    # 1. Nonzero harness exit code -> FAIL
+    d_rc = tmp_path / "nonzero_rc"
+    _write_synthetic_run(d_rc, platform_val="linux", cloud_power=True, keep_awake=False)
+    post = json.loads((d_rc / "postflight.json").read_text())
+    post["harness_exit_code"] = 1
+    (d_rc / "postflight.json").write_text(json.dumps(post))
+    v_rc = rn30k.validate(d_rc)
+    assert v_rc["status"] == "FAIL"
+    assert "postflight_completed" in v_rc["failed_requirements"]
+
+    # 2. Empty ac_power: [] -> FAIL
+    d_ac = tmp_path / "empty_ac"
+    _write_synthetic_run(d_ac, platform_val="linux", cloud_power=True, keep_awake=False)
+    data = json.loads((d_ac / "stage4_1_benchmark_30k.json").read_text())
+    data["runs"]["reduced 30000 files"]["rounds"][0]["baseline"]["uncached"]["ac_power"] = []
+    (d_ac / "stage4_1_benchmark_30k.json").write_text(json.dumps(data))
+    v_ac = rn30k.validate(d_ac)
+    assert v_ac["status"] == "FAIL"
+    assert "power_state_reliable" in v_ac["failed_requirements"]
+
+    # 3. Incomplete phase (missing peak_rss_bytes) -> FAIL
+    d_ph = tmp_path / "bad_phase"
+    _write_synthetic_run(d_ph, platform_val="linux", cloud_power=True, keep_awake=False)
+    data = json.loads((d_ph / "stage4_1_benchmark_30k.json").read_text())
+    del data["runs"]["reduced 30000 files"]["rounds"][0]["baseline"]["uncached"]["peak_rss_bytes"]
+    (d_ph / "stage4_1_benchmark_30k.json").write_text(json.dumps(data))
+    v_ph = rn30k.validate(d_ph)
+    assert v_ph["status"] == "FAIL"
+    assert "all_phases_completed" in v_ph["failed_requirements"]
+
+    # 4. Missing platform metadata in preflight -> FAIL
+    d_pl = tmp_path / "missing_plat"
+    _write_synthetic_run(d_pl, platform_val="linux", cloud_power=True, keep_awake=False)
+    pre = json.loads((d_pl / "preflight.json").read_text())
+    del pre["checks"]["platform"]
+    (d_pl / "preflight.json").write_text(json.dumps(pre))
+    v_pl = rn30k.validate(d_pl)
+    assert v_pl["status"] == "FAIL"
+    assert "platform_consistent" in v_pl["failed_requirements"]

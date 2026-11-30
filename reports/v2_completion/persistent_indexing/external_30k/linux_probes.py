@@ -208,10 +208,21 @@ def discover_cgroups(root: Path = Path("/")) -> dict[str, Any]:
     v1_cpu_rel, v1_cpu_ns_hidden = _mount_relative_path(v1_cpu_raw_rel, v1_cpu_mr) if v1_cpu_present else ("", False)
     v1_cpu_ancestors = _ancestor_dirs(v1_cpu_base, v1_cpu_rel) if v1_cpu_present else []
 
+    discovery_ok = bool(cgroup_raw is not None and parsed and (v2_present or v1_mem_present))
+    discovery_error = None
+    if cgroup_raw is None:
+        discovery_error = "missing_or_unreadable_proc_self_cgroup"
+    elif not parsed:
+        discovery_error = "empty_or_malformed_proc_self_cgroup"
+    elif not (v2_present or v1_mem_present):
+        discovery_error = "no_cgroup_v2_or_v1_memory_controller_found"
+
     return {
         "raw": cgroup_raw,
         "parsed": parsed,
         "mountinfo_present": mountinfo_raw is not None,
+        "cgroup_discovery_ok": discovery_ok,
+        "discovery_error": discovery_error,
         "v2_present": v2_present,
         "v2_mount_point": str(v2_base),
         "v2_rel_path": "/" + v2_raw_rel if v2_present else None,
@@ -294,13 +305,17 @@ def memory_status_linux(root: Path = Path("/")) -> dict[str, Any]:
     cg_psi: dict[str, Any] = {}
     ancestor_limits: list[dict[str, Any]] = []
 
-    headroom_known = True
+    limit_known = bool(cg.get("cgroup_discovery_ok"))
+    headroom_known = bool(cg.get("cgroup_discovery_ok"))
     headroom_candidates: list[int] = []
     namespace_hidden = False
+    if not cg.get("cgroup_discovery_ok"):
+        warnings.append(cg.get("discovery_error") or "cgroup_discovery_failed")
 
     if cg["v2_present"]:
         cgroup_version = "v2"
         namespace_hidden = cg["v2_namespace_hidden_ancestors"]
+        v2_base_dir = cg["v2_ancestors"][-1]
         finite_limits: list[int] = []
         finite_highs: list[int] = []
         for d in cg["v2_ancestors"]:
@@ -310,10 +325,26 @@ def memory_status_linux(root: Path = Path("/")) -> dict[str, Any]:
             lim = _parse_int(raw_max)
             high = _parse_int(raw_high)
             cur = _parse_int(raw_cur)
-            if raw_max is not None and raw_max != "max" and lim is None:
-                warnings.append(f"malformed_memory_max:{d.name}={raw_max!r}")
+            if raw_max == "max":
+                limit_status = "unlimited"
+            elif lim is not None:
+                limit_status = "finite"
+            elif raw_max is None:
+                if d == v2_base_dir and len(cg["v2_ancestors"]) > 1:
+                    limit_status = "root_no_limit_file"
+                else:
+                    limit_status = "missing_expected"
+                    limit_known = False
+                    headroom_known = False
+                    warnings.append(f"missing_expected_memory_max:{d.name or '/'}")
+            else:
+                limit_status = "malformed"
+                limit_known = False
+                headroom_known = False
+                warnings.append(f"malformed_memory_max:{d.name or '/'}={raw_max!r}")
+
             if raw_cur is not None and cur is None:
-                warnings.append(f"malformed_memory_current:{d.name}={raw_cur!r}")
+                warnings.append(f"malformed_memory_current:{d.name or '/'}={raw_cur!r}")
             if lim is not None:
                 finite_limits.append(lim)
                 if cur is None:
@@ -329,6 +360,7 @@ def memory_status_linux(root: Path = Path("/")) -> dict[str, Any]:
                 finite_highs.append(high)
             ancestor_limits.append({
                 "path": d.name or "/",
+                "limit_status": limit_status,
                 "memory_max": raw_max,
                 "memory_high": raw_high,
                 "current_bytes": cur,
@@ -356,11 +388,24 @@ def memory_status_linux(root: Path = Path("/")) -> dict[str, Any]:
             raw_cur = _read_text(d / "memory.usage_in_bytes")
             lim = _parse_int(raw_lim)
             cur = _parse_int(raw_cur)
-            if raw_lim is not None and lim is None:
-                warnings.append(f"malformed_v1_memory_limit:{d.name}={raw_lim!r}")
+            if raw_lim is None:
+                limit_status = "missing_expected"
+                limit_known = False
+                headroom_known = False
+                warnings.append(f"missing_expected_v1_memory_limit:{d.name or '/'}")
+            elif lim is None:
+                limit_status = "malformed"
+                limit_known = False
+                headroom_known = False
+                warnings.append(f"malformed_v1_memory_limit:{d.name or '/'}={raw_lim!r}")
+            elif lim >= CGROUP_V1_UNLIMITED_THRESHOLD:
+                limit_status = "unlimited"
+            else:
+                limit_status = "finite"
+
             if raw_cur is not None and cur is None:
-                warnings.append(f"malformed_v1_memory_usage:{d.name}={raw_cur!r}")
-            is_finite = lim is not None and lim < CGROUP_V1_UNLIMITED_THRESHOLD
+                warnings.append(f"malformed_v1_memory_usage:{d.name or '/'}={raw_cur!r}")
+            is_finite = limit_status == "finite" and lim is not None
             if is_finite:
                 finite_limits.append(lim)
                 if cur is None:
@@ -374,6 +419,7 @@ def memory_status_linux(root: Path = Path("/")) -> dict[str, Any]:
                 lvl_headroom = None
             ancestor_limits.append({
                 "path": d.name or "/",
+                "limit_status": limit_status,
                 "memory_limit_in_bytes": raw_lim,
                 "current_bytes": cur,
                 "headroom_bytes": lvl_headroom,
@@ -388,7 +434,7 @@ def memory_status_linux(root: Path = Path("/")) -> dict[str, Any]:
         cg_stat = {k: cg_stat_all[k] for k in ("rss", "cache", "swap", "pgfault", "pgmajfault") if k in cg_stat_all}
 
     # Effective total and conservative available memory across host + every finite cgroup ancestor
-    if host_total is None or host_avail is None:
+    if host_total is None or host_avail is None or not limit_known:
         eff_total = None
         eff_avail = None
         headroom_known = False
@@ -399,6 +445,9 @@ def memory_status_linux(root: Path = Path("/")) -> dict[str, Any]:
             headroom_known = False
         else:
             eff_avail = min(host_avail, *headroom_candidates)
+    elif not headroom_known:
+        eff_total = host_total
+        eff_avail = None
     else:
         eff_total = host_total
         eff_avail = host_avail
@@ -406,10 +455,12 @@ def memory_status_linux(root: Path = Path("/")) -> dict[str, Any]:
     return {
         "platform": "linux",
         "cgroup_version": cgroup_version,
+        "cgroup_discovery_ok": cg.get("cgroup_discovery_ok"),
         "cgroup_rel_path": cg["v2_rel_path"] or cg["v1_memory_rel_path"],
         "namespace_hidden_ancestors": namespace_hidden,
         "total_bytes": eff_total,
         "available_bytes": eff_avail,
+        "limit_known": limit_known,
         "headroom_known": headroom_known,
         "host_total_bytes": host_total,
         "host_available_bytes": host_avail,
@@ -730,15 +781,23 @@ class LinuxResourceMonitor:
         self._peak_swap_used_bytes: int = 0
         self._samples: int = 0
         self._started_utc: str | None = None
+        self._errors: list[str] = []
 
     def _snapshot(self) -> dict[str, Any]:
         mem = memory_status_linux(self.root)
         cpu = cpu_info_linux(self.root)
+        cg = discover_cgroups(self.root)
+        ancestor_oom_events: dict[str, dict[str, int]] = {}
+        for d in cg.get("v2_ancestors", [])[1:]:
+            ev = _parse_kv_int(_read_text(d / "memory.events"))
+            if ev:
+                ancestor_oom_events[d.name or "/"] = {k: ev[k] for k in ("oom", "oom_kill", "oom_group_kill") if k in ev}
         return {
             "utc": _utc(),
             "cgroup_current_bytes": mem.get("cgroup_current_bytes"),
             "cgroup_peak_bytes": mem.get("cgroup_peak_bytes"),
             "cgroup_events": mem.get("cgroup_events", {}),
+            "ancestor_oom_events": ancestor_oom_events,
             "swap_used_bytes": mem.get("swap_used_bytes", 0),
             "vmstat": mem.get("vmstat", {}),
             "memory_pressure_psi": mem.get("memory_pressure_psi", {}),
@@ -746,17 +805,20 @@ class LinuxResourceMonitor:
         }
 
     def _loop(self) -> None:
-        while not self._stop.is_set():
-            snap = self._snapshot()
-            self._samples += 1
-            cur = snap.get("cgroup_current_bytes") or 0
-            if cur > self._peak_cgroup_bytes:
-                self._peak_cgroup_bytes = cur
-            swp = snap.get("swap_used_bytes") or 0
-            if swp > self._peak_swap_used_bytes:
-                self._peak_swap_used_bytes = swp
-            self._end_snap = snap
-            self._stop.wait(self.interval_s)
+        try:
+            while not self._stop.is_set():
+                snap = self._snapshot()
+                self._samples += 1
+                cur = snap.get("cgroup_current_bytes") or 0
+                if cur > self._peak_cgroup_bytes:
+                    self._peak_cgroup_bytes = cur
+                swp = snap.get("swap_used_bytes") or 0
+                if swp > self._peak_swap_used_bytes:
+                    self._peak_swap_used_bytes = swp
+                self._end_snap = snap
+                self._stop.wait(self.interval_s)
+        except Exception as exc:
+            self._errors.append(f"monitor_loop_error:{exc}")
 
     def start(self) -> None:
         self._started_utc = _utc()
@@ -771,15 +833,31 @@ class LinuxResourceMonitor:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
+            if self._thread.is_alive():
+                self._errors.append("monitor_thread_did_not_terminate")
         end = self._snapshot()
         self._end_snap = end
-        start = self._start_snap or end
+        start = self._start_snap
+        if start is None:
+            self._errors.append("missing_start_snapshot")
+            start = end
 
-        def delta(section: str, key: str) -> int:
-            return max(0, int(end.get(section, {}).get(key, 0)) - int(start.get(section, {}).get(key, 0)))
+        counter_decreases: list[str] = []
+
+        def delta(section: str, key: str) -> int | None:
+            s_val = start.get(section, {}).get(key)
+            e_val = end.get(section, {}).get(key)
+            if not isinstance(s_val, int) or isinstance(s_val, bool) or not isinstance(e_val, int) or isinstance(e_val, bool):
+                return None
+            if e_val < s_val:
+                counter_decreases.append(f"{section}.{key}:{s_val}->{e_val}")
+                return None
+            return e_val - s_val
 
         oom_delta = delta("cgroup_events", "oom")
-        oom_kill_delta = delta("cgroup_events", "oom_kill") + delta("cgroup_events", "oom_group_kill")
+        oom_kill_base = delta("cgroup_events", "oom_kill")
+        oom_group_delta = delta("cgroup_events", "oom_group_kill")
+        oom_kill_delta = (oom_kill_base + (oom_group_delta or 0)) if oom_kill_base is not None else None
         vm_oom_kill_delta = delta("vmstat", "oom_kill")
         nr_throttled_delta = delta("cgroup_cpu_stat", "nr_throttled")
         throttled_usec_delta = delta("cgroup_cpu_stat", "throttled_usec")
@@ -787,10 +865,32 @@ class LinuxResourceMonitor:
         pswpout_delta = delta("vmstat", "pswpout")
         pgmajfault_delta = delta("vmstat", "pgmajfault")
 
+        ancestor_oom_detected = False
+        for path_key, e_ev in end.get("ancestor_oom_events", {}).items():
+            s_ev = start.get("ancestor_oom_events", {}).get(path_key, {})
+            for k in ("oom", "oom_kill", "oom_group_kill"):
+                if k in e_ev and k in s_ev and isinstance(e_ev[k], int) and isinstance(s_ev[k], int):
+                    if e_ev[k] < s_ev[k]:
+                        counter_decreases.append(f"ancestor_oom_events.{path_key}.{k}:{s_ev[k]}->{e_ev[k]}")
+                    elif e_ev[k] > s_ev[k]:
+                        ancestor_oom_detected = True
+
+        oom_counters_present = (oom_delta is not None or oom_kill_base is not None or vm_oom_kill_delta is not None)
+        oom_detected = bool(
+            (oom_delta is not None and oom_delta > 0)
+            or (oom_kill_delta is not None and oom_kill_delta > 0)
+            or (vm_oom_kill_delta is not None and vm_oom_kill_delta > 0)
+            or ancestor_oom_detected
+        )
+
         return {
             "started_utc": self._started_utc,
             "ended_utc": end["utc"],
+            "interval_s": self.interval_s,
             "samples": self._samples,
+            "errors": list(self._errors),
+            "oom_counters_present": oom_counters_present,
+            "counter_decreases": counter_decreases,
             "peak_cgroup_current_bytes": self._peak_cgroup_bytes,
             "cgroup_reported_peak_bytes": end.get("cgroup_peak_bytes"),
             "peak_swap_used_bytes": self._peak_swap_used_bytes,
@@ -805,9 +905,9 @@ class LinuxResourceMonitor:
                 "vmstat_pgmajfault": pgmajfault_delta,
             },
             "anomalies": {
-                "oom_detected": (oom_delta > 0 or oom_kill_delta > 0 or vm_oom_kill_delta > 0),
-                "cpu_throttling_detected": nr_throttled_delta > 0,
-                "swap_activity_detected": (pswpin_delta > 0 or pswpout_delta > 0),
+                "oom_detected": oom_detected,
+                "cpu_throttling_detected": bool(nr_throttled_delta is not None and nr_throttled_delta > 0),
+                "swap_activity_detected": bool((pswpin_delta is not None and pswpin_delta > 0) or (pswpout_delta is not None and pswpout_delta > 0)),
             },
             "start_snapshot": start,
             "end_snapshot": end,
